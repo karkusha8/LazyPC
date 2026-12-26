@@ -7,7 +7,8 @@ import android.util.Base64
 data class TrustedPc(
     val pcIdentityPublic: String,
     val hardwareAlias: String,
-    val name: String
+    val name: String,
+    val platform: String? = null
 )
 
 class TrustedPcStore(private val context: Context) {
@@ -26,7 +27,10 @@ class TrustedPcStore(private val context: Context) {
                 TrustedPc(
                     pcIdentityPublic = identity,
                     hardwareAlias = alias,
-                    name = "Компьютер · ${identity.take(7)}"
+                    name = prefs.getString(PC_NAME_PREFIX + key, null)
+                        ?.takeIf { it.isNotBlank() } ?: DEFAULT_PC_NAME,
+                    platform = prefs.getString(PC_PLATFORM_PREFIX + key, null)
+                        ?.takeIf { it.isNotBlank() }
                 )
             }
             .sortedBy { it.name }
@@ -42,12 +46,41 @@ class TrustedPcStore(private val context: Context) {
             .commit()
     }
 
+    /** Persist a user-facing name without changing the trusted device identity. */
+    fun rename(pcIdentityPublic: String, newName: String): Boolean {
+        val normalizedName = newName.trim()
+        if (pcIdentityPublic.isBlank() || normalizedName.isEmpty()) return false
+        if (!prefs.contains(PC_STATIC_PREFIX + pcIdentityPublic)) return false
+        return prefs.edit()
+            .putString(PC_NAME_PREFIX + pcIdentityPublic, normalizedName)
+            .commit()
+    }
+
+    /** Persist platform information reported by the paired PC agent.
+     * Pass null or a blank value when the platform is not known.
+     */
+    fun updatePlatform(pcIdentityPublic: String, platform: String?): Boolean {
+        if (pcIdentityPublic.isBlank()) return false
+        if (!prefs.contains(PC_STATIC_PREFIX + pcIdentityPublic)) return false
+
+        val normalizedPlatform = platform?.trim()?.takeIf { it.isNotEmpty() }
+        val editor = prefs.edit()
+        if (normalizedPlatform == null) {
+            editor.remove(PC_PLATFORM_PREFIX + pcIdentityPublic)
+        } else {
+            editor.putString(PC_PLATFORM_PREFIX + pcIdentityPublic, normalizedPlatform)
+        }
+        return editor.commit()
+    }
+
     fun remove(pcIdentityPublic: String) {
         val key = pcIdentityPublic
         val alias = prefs.getString(HW_ALIAS_PREFIX + key, null)
         prefs.edit()
             .remove(PC_STATIC_PREFIX + key)
             .remove(HW_ALIAS_PREFIX + key)
+            .remove(PC_NAME_PREFIX + key)
+            .remove(PC_PLATFORM_PREFIX + key)
             .commit()
 
         // Delete only this PC's session-authorization key; leave the phone's
@@ -64,5 +97,8 @@ class TrustedPcStore(private val context: Context) {
     companion object {
         private const val PC_STATIC_PREFIX = "pc_static_"
         private const val HW_ALIAS_PREFIX = "hw_alias_"
+        private const val PC_NAME_PREFIX = "pc_name_"
+        private const val PC_PLATFORM_PREFIX = "pc_platform_"
+        private const val DEFAULT_PC_NAME = "Компьютер"
     }
 }

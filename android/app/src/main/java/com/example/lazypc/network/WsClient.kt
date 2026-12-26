@@ -27,6 +27,7 @@ class WsClient(
     private var onText: ((String) -> Unit)? = null
     private var onConnectionState: ((Boolean) -> Unit)? = null
     private var onPcStatus: ((String, Boolean) -> Unit)? = null
+    private var onTrustedPcStatuses: ((Map<String, Boolean>) -> Unit)? = null
 
     private val securityKeyStore = SecurityKeyStore()
 
@@ -59,6 +60,10 @@ class WsClient(
 
     fun setOnPcStatus(callback: (String, Boolean) -> Unit) {
         onPcStatus = callback
+    }
+
+    fun setOnTrustedPcStatuses(callback: (Map<String, Boolean>) -> Unit) {
+        onTrustedPcStatuses = callback
     }
 
     @Synchronized
@@ -232,6 +237,22 @@ class WsClient(
             put("pc_code", normalized)
         }
 
+        return sendText(json.toString())
+    }
+
+    /** Request a batch of presence states using the pinned Secure Link PC public keys. */
+    fun requestTrustedPcStatuses(pcIdentityPublics: List<String>): Boolean {
+        if (!isSignalingReady()) return false
+        val identities = pcIdentityPublics
+            .asSequence()
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(256)
+            .toList()
+        val json = JSONObject().apply {
+            put("type", "get_trusted_pc_statuses")
+            put("pc_identity_publics", org.json.JSONArray(identities))
+        }
         return sendText(json.toString())
     }
 
@@ -523,6 +544,22 @@ class WsClient(
                     val json = JSONObject(text)
 
                     when (json.optString("type")) {
+                        "trusted_pc_statuses" -> {
+                            val statuses = mutableMapOf<String, Boolean>()
+                            val items = json.optJSONArray("statuses")
+                            if (items != null) {
+                                for (index in 0 until items.length()) {
+                                    val item = items.optJSONObject(index) ?: continue
+                                    val identity = item.optString("pc_identity_public")
+                                    if (identity.isNotBlank()) {
+                                        statuses[identity] = item.optBoolean("online", false)
+                                    }
+                                }
+                            }
+                            onTrustedPcStatuses?.invoke(statuses)
+                            return
+                        }
+
                         "pc_status" -> {
                             val pcCode = json.optString("pc_code")
                             val online = json.optBoolean("online", false)

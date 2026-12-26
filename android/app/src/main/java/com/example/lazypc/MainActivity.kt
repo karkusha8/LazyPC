@@ -20,6 +20,10 @@ import android.content.ClipData
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
+import com.example.lazypc.settings.LazyPcSettings
+import com.example.lazypc.settings.LazyPcSettingsStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -46,8 +50,11 @@ import com.example.lazypc.video.CustomVideoRenderer
 import com.example.lazypc.service.WebRTCForegroundService
 import com.example.lazypc.security.TrustedPc
 import com.example.lazypc.security.TrustedPcStore
+import com.example.lazypc.history.SessionHistoryEntry
+import com.example.lazypc.history.SessionHistoryStore
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
+import kotlin.math.roundToInt
 import org.webrtc.VideoTrack
 
 class MainActivity : AppCompatActivity() {
@@ -74,8 +81,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private lateinit var trustedPcStore: TrustedPcStore
+    private lateinit var settingsStore: LazyPcSettingsStore
+    private var appSettings by mutableStateOf(LazyPcSettings())
+    private var mouseSensitivity = 1.0f
+    private var dragModeDefaultEnabled = false
+    private var clipboardSyncEnabled = true
+    private lateinit var sessionHistoryStore: SessionHistoryStore
     private var trustedPcs by mutableStateOf<List<TrustedPc>>(emptyList())
-    private var pcOnline by mutableStateOf<Map<String, Boolean>>(emptyMap())
+    private var pcOnline by mutableStateOf<Map<String, Boolean?>>(emptyMap())
+    private var historyEntries by mutableStateOf<List<SessionHistoryEntry>>(emptyList())
+    private var pendingHistoryPcName: String? = null
+    private var activeHistoryPcName: String? = null
+    private var activeHistoryStartedAt: Long? = null
 
     private lateinit var renderer: CustomVideoRenderer
 
@@ -164,12 +181,17 @@ class MainActivity : AppCompatActivity() {
     private val pcStatusPoll = object : Runnable {
         override fun run() {
             if (!finishing && !sessionConnected && !simpleConnectionConnected) {
-                // Secure Link v4 devices are identified by their pinned public key.
-                // The legacy numeric-code status polling does not apply to v4.
-
-
-                lifecycleHandler.postDelayed(this, 10_000L)
+                requestTrustedPcStatuses()
+                lifecycleHandler.postDelayed(this, 15_000L)
             }
+        }
+    }
+
+    private fun requestTrustedPcStatuses() {
+        val service = webRtcService ?: return
+        val identities = trustedPcs.map { it.pcIdentityPublic }.distinct()
+        if (identities.isNotEmpty()) {
+            service.requestTrustedPcStatuses(identities)
         }
     }
 
@@ -227,8 +249,20 @@ class MainActivity : AppCompatActivity() {
 
         Log.d(TAG_APP, "🚀 LAZYPC START")
 
+        settingsStore = LazyPcSettingsStore(this)
+        lifecycleScope.launch {
+            settingsStore.settings.collect { savedSettings ->
+                appSettings = savedSettings
+                mouseSensitivity = sensitivityLevelToMultiplier(savedSettings.mouseSensitivity)
+                dragModeDefaultEnabled = savedSettings.dragModeDefault
+                clipboardSyncEnabled = savedSettings.clipboardSyncEnabled
+            }
+        }
+
         trustedPcStore = TrustedPcStore(this)
         trustedPcs = trustedPcStore.list()
+        sessionHistoryStore = SessionHistoryStore(this)
+        historyEntries = sessionHistoryStore.list()
 
         val serviceIntent =
             Intent(this, WebRTCForegroundService::class.java)
@@ -322,6 +356,15 @@ class MainActivity : AppCompatActivity() {
             }
     }
 
+    private fun sensitivityLevelToMultiplier(level: Float): Float {
+        val clampedLevel = level.coerceIn(1f, 100f)
+        return if (clampedLevel <= 50f) {
+            0.5f + ((clampedLevel - 1f) / 49f) * 0.5f
+        } else {
+            1f + ((clampedLevel - 50f) / 50f)
+        }
+    }
+
     private fun initializeFromService() {
         val service = webRtcService ?: return
 
@@ -340,13 +383,13 @@ class MainActivity : AppCompatActivity() {
                     when (event) {
                         is GestureEvent.Move -> {
                             val targetX =
-                                (cursorState.x + event.dx).coerceIn(
+                                (cursorState.x + event.dx * mouseSensitivity).coerceIn(
                                     mouseActionMinX,
                                     mouseActionMaxX
                                 )
 
                             val targetY =
-                                (cursorState.y + event.dy).coerceIn(
+                                (cursorState.y + event.dy * mouseSensitivity).coerceIn(
                                     mouseActionMinY,
                                     mouseActionMaxY
                                 )
@@ -387,13 +430,13 @@ class MainActivity : AppCompatActivity() {
 
                         is GestureEvent.DragMove -> {
                             val targetX =
-                                (cursorState.x + event.dx).coerceIn(
+                                (cursorState.x + event.dx * mouseSensitivity).coerceIn(
                                     mouseActionMinX,
                                     mouseActionMaxX
                                 )
 
                             val targetY =
-                                (cursorState.y + event.dy).coerceIn(
+                                (cursorState.y + event.dy * mouseSensitivity).coerceIn(
                                     mouseActionMinY,
                                     mouseActionMaxY
                                 )
@@ -505,6 +548,16 @@ class MainActivity : AppCompatActivity() {
 
                     keyboardEngine = keyboardEngine,
                     keyboardEmitter = keyboardEmitter,
+                    mouseSensitivity = appSettings.mouseSensitivity.roundToInt().coerceIn(1, 100),
+                    onMouseSensitivityChange = { level ->
+                        mouseSensitivity = sensitivityLevelToMultiplier(level.toFloat())
+                    },
+                    onMouseSensitivityChangeFinished = { level ->
+                        lifecycleScope.launch {
+                            settingsStore.setMouseSensitivity(level.toFloat())
+                        }
+                    },
+                    initialDragModeEnabled = dragModeDefaultEnabled,
 
                     onDragModeChanged = { enabled ->
                         dragModeEnabled = enabled
@@ -512,6 +565,7 @@ class MainActivity : AppCompatActivity() {
                     },
 
                     onDisconnect = {
+                        finishHistorySession()
                         connectionState = ConnectionState.Disconnecting
 
                         if (simpleConnectionConnected) {
@@ -541,6 +595,7 @@ class MainActivity : AppCompatActivity() {
                     error = simpleConnectionError,
 
                     onConnect = { pcId ->
+                        pendingHistoryPcName = "Компьютер по ID"
                         simpleConnectionError = null
                         simpleConnectionAwaitingSecret = false
                         connectionState = ConnectionState.Connecting
@@ -580,6 +635,7 @@ class MainActivity : AppCompatActivity() {
                 HomeScreen(
                     trustedPcs = trustedPcs,
                     pcOnline = pcOnline,
+                    historyEntries = historyEntries,
                     connecting = sessionConnecting,
                     connectionError = trustedConnectionError,
                     onCancelConnection = {
@@ -591,6 +647,7 @@ class MainActivity : AppCompatActivity() {
                     },
 
                     onComputerClick = { pc ->
+                        pendingHistoryPcName = pc.name
                         trustedConnectionError = null
                         connectionState = ConnectionState.Connecting
                         webRtcService?.connectTrusted(pc.pcIdentityPublic, pc.hardwareAlias)
@@ -611,14 +668,21 @@ class MainActivity : AppCompatActivity() {
                         pcOnline = pcOnline - pc.pcIdentityPublic
                         Log.d(TAG_APP, "🗑 Secure Link v4 trusted PC removed locally")
                     },
+                    onRenameComputer = { pc, newName ->
+                        val saved = trustedPcStore.rename(pc.pcIdentityPublic, newName)
+                        if (saved) {
+                            trustedPcs = trustedPcStore.list()
+                        } else {
+                            Toast.makeText(
+                                this,
+                                "Не удалось сохранить название",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                        saved
+                    },
 
-                    onSettingsClick = {
-                        Toast.makeText(
-                            this,
-                            "Настройки пока в разработке",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+                    onSettingsClick = {}
                 )
             }
         }
@@ -668,10 +732,25 @@ class MainActivity : AppCompatActivity() {
                         "🔴 SIGNALING DISCONNECTED [SERVICE]"
                     }
                 )
+                if (connected) {
+                    requestTrustedPcStatuses()
+                } else {
+                    pcOnline = emptyMap()
+                }
             },
 
             onSessionState = { connecting, connected ->
                 val wasConnected = sessionConnected
+
+                if (!wasConnected && connected) {
+                    dragModeEnabled = dragModeDefaultEnabled
+                    startHistorySession(pendingHistoryPcName ?: "Компьютер")
+                } else if (wasConnected && !connected) {
+                    finishHistorySession()
+                }
+                if (!connecting && !connected && !wasConnected) {
+                    pendingHistoryPcName = null
+                }
 
                 sessionConnecting = connecting
                 sessionConnected = connected
@@ -697,6 +776,8 @@ class MainActivity : AppCompatActivity() {
             },
             onSessionError = { message ->
                 runOnUiThread {
+                    finishHistorySession()
+                    pendingHistoryPcName = null
                     trustedConnectionError = message
                     sessionConnecting = false
                     sessionConnected = false
@@ -705,10 +786,23 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        service.registerSecurePcPlatformCallback { pcIdentityPublic, platform ->
+            runOnUiThread {
+                val saved = trustedPcStore.updatePlatform(pcIdentityPublic, platform)
+                if (saved) {
+                    trustedPcs = trustedPcStore.list()
+                    Log.i(TAG_APP, "Saved trusted PC platform: $platform")
+                } else {
+                    Log.w(TAG_APP, "Could not save platform for an unknown trusted PC")
+                }
+            }
+        }
+
         service.registerSecureLinkPairedCallback { pcIdentityPublic, hardwareAlias ->
             runOnUiThread {
                 trustedPcStore.addOrUpdate(pcIdentityPublic, hardwareAlias)
                 trustedPcs = trustedPcStore.list()
+                requestTrustedPcStatuses()
                 Toast.makeText(
                     this,
                     "Компьютер добавлен в доверенные",
@@ -833,9 +927,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        service.registerPcStatusCallback { _, _ ->
-            // Legacy PC-code status events are unrelated to Secure Link v4 identities.
+        service.registerTrustedPcStatusesCallback { statuses ->
+            runOnUiThread {
+                pcOnline = statuses
+            }
         }
+        requestTrustedPcStatuses()
 
         service.registerOrdinaryAuthCallback {
             runOnUiThread {
@@ -852,6 +949,16 @@ class MainActivity : AppCompatActivity() {
                 error ->
             runOnUiThread {
                 val wasConnected = simpleConnectionConnected
+
+                if (!wasConnected && connected) {
+                    dragModeEnabled = dragModeDefaultEnabled
+                    startHistorySession(pendingHistoryPcName ?: "Компьютер по ID")
+                } else if (wasConnected && !connected) {
+                    finishHistorySession()
+                }
+                if (!connecting && !connected && !wasConnected) {
+                    pendingHistoryPcName = null
+                }
 
                 simpleConnectionConnecting = connecting
                 simpleConnectionConnected = connected
@@ -889,7 +996,40 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun startHistorySession(computerName: String) {
+        if (activeHistoryStartedAt != null) return
+
+        activeHistoryPcName = computerName
+        activeHistoryStartedAt = System.currentTimeMillis()
+        pendingHistoryPcName = null
+        Log.i(TAG_APP, "History session started: $computerName")
+    }
+
+    private fun finishHistorySession() {
+        val startedAt = activeHistoryStartedAt ?: return
+        val endedAt = System.currentTimeMillis()
+        val computerName = activeHistoryPcName ?: "Компьютер"
+
+        if (endedAt >= startedAt) {
+            sessionHistoryStore.add(
+                SessionHistoryEntry(
+                    id = startedAt,
+                    computerName = computerName,
+                    startedAtMillis = startedAt,
+                    endedAtMillis = endedAt
+                )
+            )
+            historyEntries = sessionHistoryStore.list()
+            Log.i(TAG_APP, "History session saved: $computerName")
+        }
+
+        activeHistoryStartedAt = null
+        activeHistoryPcName = null
+        pendingHistoryPcName = null
+    }
+
     private fun sendAndroidClipboardIfAuthorized() {
+        if (!clipboardSyncEnabled) return
         val service = webRtcService ?: return
         if (!service.isSecureSessionAuthorized()) return
         val manager = clipboardManager ?: return
@@ -921,6 +1061,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleRemoteClipboardMessage(raw: String) {
+        if (!clipboardSyncEnabled) return
         val service = webRtcService ?: return
         if (!service.isSecureSessionAuthorized()) return
         try {
@@ -1024,4 +1165,4 @@ class MainActivity : AppCompatActivity() {
 
         super.onDestroy()
     }
-}830
+}

@@ -23,12 +23,14 @@ class SignalingClient:
     """
 
     def __init__(
-        self,
-        url: str,
-        pc_id: str,
+            self,
+            url: str,
+            pc_id: str,
+            pc_identity_public: str,
     ):
         self.url = url
         self.pc_id = pc_id
+        self.pc_identity_public = pc_identity_public
 
         # Stable 9-digit public locator used by Android.
         digest = hashlib.sha256(
@@ -102,6 +104,7 @@ class SignalingClient:
                         "type": "register_pc",
                         "version": 1,
                         "pc_id": self.pc_id,
+                        "pc_identity_public": self.pc_identity_public,
                     },
                     separators=(",", ":"),
                 )

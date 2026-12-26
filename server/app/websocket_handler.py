@@ -1,3 +1,4 @@
+import base64
 import json
 import time
 
@@ -157,6 +158,21 @@ def _parse_json(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _valid_pc_identity_public(value: object) -> bool:
+    if not isinstance(value, str) or len(value) > 64:
+        return False
+    try:
+        raw_text = value.encode("ascii")
+        padded = raw_text + b"=" * ((4 - len(raw_text) % 4) % 4)
+        raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+    except (ValueError, UnicodeError):
+        return False
+    if len(raw) != 32:
+        return False
+    canonical = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    return canonical == value
+
+
 async def _handle_agent_handshake(
     ws: WebSocket,
 ) -> str | None:
@@ -189,11 +205,13 @@ async def _handle_agent_handshake(
         return None
 
     pc_id = message.get("pc_id")
+    pc_identity_public = message.get("pc_identity_public")
 
     if (
         not isinstance(pc_id, str)
         or not pc_id.startswith("lazypc-")
         or len(pc_id) > 128
+        or (pc_identity_public is not None and not _valid_pc_identity_public(pc_identity_public))
     ):
         await safe_send_text(
             ws,
@@ -209,6 +227,7 @@ async def _handle_agent_handshake(
     previous = await registry.register_agent(
         pc_id,
         ws,
+        pc_identity_public=pc_identity_public,
     )
 
     if previous is not None and previous is not ws:
@@ -406,6 +425,36 @@ async def _handle_pc_status(
         f"📡 PC status: {lookup_code} -> "
         f"{'ONLINE' if online else 'OFFLINE'}"
     )
+
+
+async def _handle_trusted_pc_statuses(
+    ws: WebSocket,
+    message: dict,
+) -> None:
+    """Batch presence lookup by Secure Link v4 public PC identities."""
+    requested = message.get("pc_identity_publics")
+    if not isinstance(requested, list) or len(requested) > 256:
+        await safe_send_text(ws, json.dumps({
+            "type": "trusted_pc_statuses",
+            "version": 1,
+            "statuses": [],
+            "reason": "invalid_pc_identity_list",
+        }))
+        return
+
+    # Deduplicate while preserving order; ignore malformed public keys.
+    identities = list(dict.fromkeys(
+        value for value in requested if _valid_pc_identity_public(value)
+    ))
+    online = await registry.online_by_pc_identity(identities)
+    await safe_send_text(ws, json.dumps({
+        "type": "trusted_pc_statuses",
+        "version": 1,
+        "statuses": [
+            {"pc_identity_public": identity, "online": online[identity]}
+            for identity in identities
+        ],
+    }, separators=(",", ":")))
 
 
 async def _handle_connect_trusted(
@@ -674,6 +723,10 @@ async def handle_connection(ws: WebSocket):
                         ws,
                         message,
                     )
+                    continue
+
+                if message_type == "get_trusted_pc_statuses":
+                    await _handle_trusted_pc_statuses(ws, message)
                     continue
 
                 if message_type == "disconnect_pc":

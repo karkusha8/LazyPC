@@ -68,9 +68,11 @@ class WebRTCForegroundService : Service() {
     private var onSessionError: ((String) -> Unit)? = null
     private var onTrustedPcPaired: ((String, String?) -> Unit)? = null
     private var onSecureLinkPaired: ((String, String) -> Unit)? = null
+    private var onSecurePcPlatform: ((String, String) -> Unit)? = null
     private var onDirectSessionState: ((Boolean, Boolean, String?) -> Unit)? = null
     private var onOrdinaryAuthRequired: (() -> Unit)? = null
     private var onPcStatus: ((String, Boolean) -> Unit)? = null
+    private var onTrustedPcStatuses: ((Map<String, Boolean>) -> Unit)? = null
 
     private var sessionConnecting = false
     private var sessionConnected = false
@@ -246,6 +248,10 @@ class WebRTCForegroundService : Service() {
 
         ws.setOnPcStatus { pcCode, online ->
             onPcStatus?.invoke(pcCode, online)
+        }
+
+        ws.setOnTrustedPcStatuses { statuses ->
+            onTrustedPcStatuses?.invoke(statuses)
         }
 
         webrtc = WebRTCClient(
@@ -439,6 +445,11 @@ class WebRTCForegroundService : Service() {
         onSecureLinkPaired = callback
     }
 
+    /** Receives platform metadata for the currently pinned Secure Link v4 PC. */
+    fun registerSecurePcPlatformCallback(callback: (pcIdentityPublic: String, platform: String) -> Unit) {
+        onSecurePcPlatform = callback
+    }
+
     /** UI callback displays the SAS and completes StrongBox biometric signing. */
     fun registerSecureLinkPairingCallback(
         callback: (String, Signature, (Signature?) -> Unit) -> Unit
@@ -472,6 +483,21 @@ class WebRTCForegroundService : Service() {
         return ws.requestPcStatus(pcCode)
     }
 
+    fun registerTrustedPcStatusesCallback(
+        callback: (Map<String, Boolean>) -> Unit
+    ) {
+        onTrustedPcStatuses = callback
+        ws.setOnTrustedPcStatuses(callback)
+    }
+
+    fun requestTrustedPcStatuses(pcIdentityPublics: List<String>): Boolean {
+        if (!ws.isSignalingReady()) {
+            ws.connect()
+            return false
+        }
+        return ws.requestTrustedPcStatuses(pcIdentityPublics)
+    }
+
     fun registerOrdinaryAuthCallback(
         callback: () -> Unit
     ) {
@@ -501,6 +527,7 @@ class WebRTCForegroundService : Service() {
         onSessionError = null
         onTrustedPcPaired = null
         onSecureLinkPaired = null
+        onSecurePcPlatform = null
         onDirectSessionState = null
         onOrdinaryAuthRequired = null
         onSecureLinkSas = null
@@ -1060,10 +1087,36 @@ class WebRTCForegroundService : Service() {
 
     private fun handleSecureSessionAuthChallenge(text: String) {
         val generation = sessionGeneration
+        val incoming = try {
+            JSONObject(text)
+        } catch (error: Throwable) {
+            Log.e(TAG, "Invalid Secure Link auth-channel JSON", error)
+            if (generation == sessionGeneration && sessionConnecting) {
+                failSecureLinkSession("Invalid auth challenge")
+            }
+            return
+        }
+
+        // Process metadata synchronously so it cannot race the following
+        // StrongBox challenge on a separately scheduled coroutine.
+        if (incoming.optString("type") == "pc_info") {
+            val platform = incoming.optString("platform").trim().take(64)
+            val pcStatic = secureSessionPcStatic
+            if (platform.isBlank() || pcStatic == null || generation != sessionGeneration) {
+                Log.w(TAG, "Ignoring incomplete or stale Secure Link PC information")
+                return
+            }
+            val pcIdentityPublic = SecureLinkV4.b64UrlEncode(pcStatic)
+            onSecurePcPlatform?.invoke(pcIdentityPublic, platform)
+                ?: Log.w(TAG, "PC platform received, but UI callback is not attached")
+            Log.i(TAG, "Secure Link PC platform received: $platform")
+            return
+        }
+
         serviceScope.launch(Dispatchers.IO) {
             try {
                 if (generation != sessionGeneration || !sessionConnecting) return@launch
-                val msg = JSONObject(text)
+                val msg = incoming
                 when (msg.optString("type")) {
                     "auth_complete" -> {
                         if (generation != sessionGeneration || !sessionConnecting) return@launch

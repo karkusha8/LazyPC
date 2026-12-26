@@ -55,6 +55,8 @@ dependencies {
     implementation(libs.androidx.appcompat)
     debugImplementation("androidx.compose.ui:ui-tooling")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.4")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+    implementation("androidx.datastore:datastore-preferences:1.1.1")
 
     // Network
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

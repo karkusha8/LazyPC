@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import ctypes
 import hmac
 import json
@@ -138,11 +139,15 @@ class Agent:
         )
 
         self.pc_id = self.windows_identity.device_id()
+        self.pc_identity_public = base64.urlsafe_b64encode(
+            self.pc_static_identity.public_bytes()
+        ).decode("ascii").rstrip("=")
 
         self.signaling = (
             SignalingClient(
                 signaling_url,
                 self.pc_id,
+                self.pc_identity_public,
             )
         )
 

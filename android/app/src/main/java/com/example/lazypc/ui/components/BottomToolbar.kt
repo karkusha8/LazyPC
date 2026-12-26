@@ -1,146 +1,75 @@
 package com.example.lazypc.ui.components
 
-import androidx.compose.foundation.layout.*
-import androidx.compose.material3.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-
+import com.example.lazypc.ui.theme.LazyDarkSurface
+import com.example.lazypc.ui.theme.LazyDarkSurfaceAlt
+import com.example.lazypc.ui.theme.LazyPrimaryLight
+import com.example.lazypc.ui.theme.LazySuccess
 
 @Composable
 fun BottomToolbar(
-
     keyboardVisible: Boolean,
-
     dragModeEnabled: Boolean,
-
     onToggleKeyboard: () -> Unit,
-
     onToggleDrag: () -> Unit
-
 ) {
-
     Surface(
-
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(44.dp),
-
-        color = Color(0xFF121212),
-
-        tonalElevation = 4.dp
-
+        modifier = Modifier.fillMaxWidth(),
+        color = LazyDarkSurface,
+        tonalElevation = 0.dp
     ) {
-
         Row(
-
             modifier = Modifier
-                .fillMaxSize()
-                .padding(
-                    horizontal = 8.dp,
-                    vertical = 4.dp
-                ),
-
-            horizontalArrangement =
-                Arrangement.spacedBy(8.dp),
-
-            verticalAlignment =
-                Alignment.CenterVertically
-
+                .fillMaxWidth()
+                .height(64.dp)
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-
             Button(
-
-                modifier =
-                    Modifier.height(36.dp),
-
-                onClick =
-                    onToggleKeyboard,
-
-                contentPadding =
-                    PaddingValues(
-                        horizontal = 14.dp,
-                        vertical = 0.dp
-                    ),
-
-                colors =
-                    ButtonDefaults.buttonColors(
-
-                        containerColor =
-                            Color(0xFF2C2C2C)
-                    )
-
+                modifier = Modifier.weight(1f).height(44.dp),
+                onClick = onToggleKeyboard,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (keyboardVisible) LazyPrimaryLight else LazyDarkSurfaceAlt,
+                    contentColor = if (keyboardVisible) Color(0xFF211632) else Color(0xFFF7F5FA)
+                ),
+                contentPadding = ButtonDefaults.ContentPadding
             ) {
-
                 Text(
-
-                    text =
-                        if (keyboardVisible)
-
-                            "⌨ KB OFF"
-
-                        else
-
-                            "⌨ KB ON",
-
-                    color =
-                        Color.White,
-
-                    fontSize =
-                        14.sp
+                    text = if (keyboardVisible) "⌨  Клавиатура включена" else "⌨  Клавиатура",
+                    style = MaterialTheme.typography.labelLarge
                 )
             }
 
-
             Button(
-
-                modifier =
-                    Modifier.height(36.dp),
-
-                onClick =
-                    onToggleDrag,
-
-                contentPadding =
-                    PaddingValues(
-                        horizontal = 14.dp,
-                        vertical = 0.dp
-                    ),
-
-                colors =
-                    ButtonDefaults.buttonColors(
-
-                        containerColor =
-
-                            if (dragModeEnabled)
-
-                                Color(0xFF2E7D32)
-
-                            else
-
-                                Color(0xFF2C2C2C)
-                    )
-
+                modifier = Modifier.weight(1f).height(44.dp),
+                onClick = onToggleDrag,
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (dragModeEnabled) LazySuccess else LazyDarkSurfaceAlt,
+                    contentColor = if (dragModeEnabled) Color(0xFF10251A) else Color(0xFFF7F5FA)
+                ),
+                contentPadding = ButtonDefaults.ContentPadding
             ) {
-
                 Text(
-
-                    text =
-                        if (dragModeEnabled)
-
-                            "🧲 DRAG ON"
-
-                        else
-
-                            "🧲 DRAG OFF",
-
-                    color =
-                        Color.White,
-
-                    fontSize =
-                        14.sp
+                    text = if (dragModeEnabled) "↔  Перетаскивание" else "↔  Перетаскивание",
+                    style = MaterialTheme.typography.labelLarge
                 )
             }
         }

@@ -20,24 +20,38 @@ class ConnectionRegistry:
     def __init__(self) -> None:
         self._state = SessionState()
         self._lock = asyncio.Lock()
+        # Ephemeral presence index: Secure Link v4 PC public identity -> active Agent socket.
+        # This is memory-only and is removed together with the Agent connection.
+        self._agents_by_identity: dict[str, WebSocket] = {}
+        self._identity_by_pc_id: dict[str, str] = {}
 
     async def register_agent(
         self,
         pc_id: str,
         ws: WebSocket,
+        pc_identity_public: Optional[str] = None,
     ) -> Optional[WebSocket]:
         async with self._lock:
             previous = self._state.agents.get(pc_id)
+
+            # Remove an older identity index for this same Agent ID on reconnect.
+            old_identity = self._identity_by_pc_id.pop(pc_id, None)
+            if old_identity is not None:
+                old_socket = self._agents_by_identity.get(old_identity)
+                if previous is not None and old_socket is previous.ws:
+                    self._agents_by_identity.pop(old_identity, None)
+
             self._state.agents[pc_id] = AgentEntry(
                 pc_id=pc_id,
                 ws=ws,
             )
 
-            return (
-                previous.ws
-                if previous is not None
-                else None
-            )
+            if pc_identity_public is not None:
+                # The key is public and is used only as a transient lookup index.
+                self._agents_by_identity[pc_identity_public] = ws
+                self._identity_by_pc_id[pc_id] = pc_identity_public
+
+            return previous.ws if previous is not None else None
 
     async def unregister_agent(
         self,
@@ -47,13 +61,16 @@ class ConnectionRegistry:
         async with self._lock:
             entry = self._state.agents.get(pc_id)
 
+            # A stale disconnect from an old socket must not remove a newer reconnect.
             if entry is not None and entry.ws is ws:
                 self._state.agents.pop(pc_id, None)
+                identity = self._identity_by_pc_id.pop(pc_id, None)
+                if identity is not None and self._agents_by_identity.get(identity) is ws:
+                    self._agents_by_identity.pop(identity, None)
 
-            # Detach clients that were using this Agent.
-            for client in self._state.clients.values():
-                if client.pc_id == pc_id:
-                    client.pc_id = None
+                for client in self._state.clients.values():
+                    if client.pc_id == pc_id:
+                        client.pc_id = None
 
     async def register_client(
         self,
@@ -66,28 +83,6 @@ class ConnectionRegistry:
                 ws=ws,
                 pairing_mode=pairing_mode,
             )
-
-    async def unregister_agent(
-            self,
-            pc_id: str,
-            ws: WebSocket,
-    ) -> None:
-        async with self._lock:
-            entry = self._state.agents.get(pc_id)
-
-            print(
-                f"[REGISTRY] unregister_agent: "
-                f"pc_id={pc_id}, "
-                f"entry_exists={entry is not None}, "
-                f"same_ws={entry is not None and entry.ws is ws}"
-            )
-
-            if entry is not None and entry.ws is ws:
-                self._state.agents.pop(pc_id, None)
-
-            for client in self._state.clients.values():
-                if client.pc_id == pc_id:
-                    client.pc_id = None
 
     async def set_client_pc(
             self,
@@ -159,6 +154,17 @@ class ConnectionRegistry:
                 return None
 
             return client.pc_id
+
+    async def online_by_pc_identity(
+        self,
+        pc_identities: list[str],
+    ) -> dict[str, bool]:
+        """Return transient presence for the requested Secure Link public keys."""
+        async with self._lock:
+            return {
+                identity: identity in self._agents_by_identity
+                for identity in pc_identities
+            }
 
     async def find_pc(
         self,
