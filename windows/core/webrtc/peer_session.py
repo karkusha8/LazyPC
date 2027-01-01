@@ -80,6 +80,8 @@ class PeerConnection:
         self.on_hardware_auth_message: Callable | None = None
         self.on_auth_channel_open: Callable | None = None
         self.on_auth_message: Callable | None = None
+        self.on_files_event: Callable | None = None
+        self._file_transfer_manager = None
 
     def _new_transport(self) -> NativePeerConnection:
         transport = NativePeerConnection(self.dll_path)
@@ -87,6 +89,7 @@ class PeerConnection:
         transport.on_bytes = self._dispatch_bytes
         transport.on_auth_text = self._dispatch_auth_text
         transport.on_auth_bytes = self._dispatch_auth_bytes
+        transport.on_files_event = self._dispatch_files_event
         transport.on_auth_open = self._on_auth_channel_open
         transport.on_data_open = self._on_channel_open
         transport.on_data_close = self._on_channel_close
@@ -113,6 +116,35 @@ class PeerConnection:
         # Secure Link v4 auth messages are structured text. Drop binary frames.
         print("[SECURITY] Dropped binary frame on Trusted Device auth channel")
 
+    async def _dispatch_files_event(self, event: dict):
+        # File ingress is isolated from control and remains closed until the
+        # same authenticated session gate has completed.
+        if not self.security_authorized:
+            print("[SECURITY] Dropped files-channel event before authorization")
+            return
+        if self.on_files_event is not None:
+            await self._call(self.on_files_event, event.get("data", b""))
+
+    async def send_file(self, path):
+        """Send a file through the authenticated, dedicated files channel."""
+        if not self.security_authorized:
+            raise PermissionError("Secure Link session is not authorized")
+        from .file_transfer import FileTransferManager
+        if self._file_transfer_manager is None:
+            self._file_transfer_manager = FileTransferManager(self.send_file_chunk)
+        return await self._file_transfer_manager.send_file(path)
+
+    def send_file_chunk(self, data: bytes) -> bool:
+        """Send one binary frame on files; never route it through control."""
+        if not self.security_authorized or not isinstance(data, bytes):
+            return False
+        if not data or len(data) > 64 * 1024:
+            return False
+        transport = self._transport
+        if transport is None or not self._started:
+            return False
+        return transport.send_files(data)
+
     async def _on_auth_channel_open(self):
         print("[NATIVE-WEBRTC] Trusted Device auth channel opened")
         if self.on_auth_channel_open is not None:
@@ -134,9 +166,9 @@ class PeerConnection:
         _log_video_codecs("REMOTE SECURE OFFER", sdp)
         await transport.set_remote_description("offer", sdp)
         self._remote_description_set = True
-        # Android creates the dedicated auth channel before its offer. Windows
-        # creates only the control channel; both channels are then negotiated
-        # on the same SCTP m-line without exposing authorization to commands.
+        # Android creates auth + files before its offer. Windows creates only
+        # control as answerer. The three channels share SCTP but files messages
+        # are dispatched through their own bounded native queue and callback.
         transport.create_control_channel()
         answer = await transport.create_answer()
         _log_video_codecs("LOCAL SECURE ANSWER", answer)

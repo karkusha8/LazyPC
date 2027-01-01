@@ -31,6 +31,9 @@ class NativePeerConnection:
         self.on_auth_bytes: Optional[Callable[[bytes], object]] = None
         self.on_auth_open: Optional[Callable[[], object]] = None
         self.on_auth_close: Optional[Callable[[], object]] = None
+        self.on_files_event: Optional[EventCallback] = None
+        self.on_files_open: Optional[Callable[[], object]] = None
+        self.on_files_close: Optional[Callable[[], object]] = None
 
         # Receives a signaling-ready dict: candidate, sdpMid, sdpMLineIndex.
         self.on_ice_candidate: Optional[
@@ -126,6 +129,18 @@ class NativePeerConnection:
     def control_state(self) -> int:
         self._require_running()
         return self.native.control_state()
+
+    def create_files_channel(self):
+        self._require_running()
+        self.native.create_files_channel()
+
+    def files_state(self) -> int:
+        self._require_running()
+        return self.native.files_state()
+
+    def send_files(self, data: bytes) -> bool:
+        self._require_running()
+        return self.native.send_files(data, binary=True)
 
     def send_text(self, text: str) -> bool:
         self._require_running()
@@ -262,10 +277,17 @@ class NativePeerConnection:
         try:
             while self._running:
                 events = self.native.drain_events()
-
                 if events:
                     for event in events:
                         await self._dispatch_event(event)
+
+                # Drain only a small batch per tick. File callbacks therefore
+                # cannot monopolize the asyncio loop or delay control events.
+                for _ in range(8):
+                    file_event = self.native.next_files_event()
+                    if file_event is None:
+                        break
+                    await self._dispatch_files_event(file_event)
 
                 # Small polling interval keeps control latency low
                 # without spinning a CPU core at 100%.
@@ -279,6 +301,23 @@ class NativePeerConnection:
                 "[NATIVE-WEBRTC] Event loop error:",
                 repr(exc),
             )
+
+    async def _dispatch_files_event(self, event: dict):
+        event_type = event["type"]
+        data = event["data"]
+        if event_type == "datachannel_state_files":
+            state = str(data)
+            if state == "open" and self.on_files_open is not None:
+                await self._invoke(self.on_files_open)
+            elif state == "closed" and self.on_files_close is not None:
+                await self._invoke(self.on_files_close)
+            return
+        if event_type == "datachannel_message_files":
+            if self.on_files_event is not None:
+                await self._invoke(self.on_files_event, event)
+            return
+        if self.on_files_event is not None:
+            await self._invoke(self.on_files_event, event)
 
     async def _dispatch_event(self, event: dict):
         event_type = event["type"]

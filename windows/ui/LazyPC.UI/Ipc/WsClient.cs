@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Net.WebSockets;
 using System.Text;
@@ -20,6 +20,26 @@ public sealed class WsClient : IDisposable
 
     public bool IsConnected =>
         _socket?.State == WebSocketState.Open;
+
+    // Drop a stale/broken transport while keeping the client reusable.
+    public void ResetConnection()
+    {
+        var socket = Interlocked.Exchange(ref _socket, null);
+        if (socket is null)
+            return;
+
+        try { socket.Abort(); } catch { }
+        try { socket.Dispose(); } catch { }
+    }
+
+    private void ResetSocketIfCurrent(ClientWebSocket socket)
+    {
+        if (ReferenceEquals(Interlocked.CompareExchange(ref _socket, null, socket), socket))
+        {
+            try { socket.Abort(); } catch { }
+            try { socket.Dispose(); } catch { }
+        }
+    }
 
     public async Task ConnectAsync(
         CancellationToken cancellationToken = default)
@@ -115,6 +135,7 @@ public sealed class WsClient : IDisposable
                 $"[IPC] UI -> Agent WRITE FAILED: {error}"
             );
 
+            ResetSocketIfCurrent(socket);
             throw;
         }
         finally
@@ -163,9 +184,27 @@ public sealed class WsClient : IDisposable
                     WebSocketMessageType.Close)
                 {
                     Console.WriteLine(
-                        "[IPC] Agent -> UI: WebSocket closed"
+                        $"[IPC] Agent -> UI: WebSocket close received; " +
+                        $"status={result.CloseStatus}, reason={result.CloseStatusDescription}"
                     );
 
+                    try
+                    {
+                        if (socket.State == WebSocketState.CloseReceived)
+                        {
+                            await socket.CloseOutputAsync(
+                                WebSocketCloseStatus.NormalClosure,
+                                "UI acknowledged close",
+                                cancellationToken
+                            );
+                        }
+                    }
+                    catch (Exception closeError)
+                    {
+                        Console.WriteLine($"[IPC] Close acknowledgement failed: {closeError.Message}");
+                    }
+
+                    ResetSocketIfCurrent(socket);
                     return null;
                 }
 
@@ -237,6 +276,15 @@ public sealed class WsClient : IDisposable
             return JsonDocument.Parse(
                 parsed.RootElement.GetRawText()
             );
+        }
+        catch (Exception error)
+        {
+            if (error is not OperationCanceledException)
+            {
+                Console.WriteLine($"[IPC] RECEIVE FAILED: {error}");
+                ResetSocketIfCurrent(socket);
+            }
+            throw;
         }
         finally
         {
@@ -367,15 +415,7 @@ public sealed class WsClient : IDisposable
 
     private void DisposeSocketOnly()
     {
-        try
-        {
-            _socket?.Dispose();
-        }
-        catch
-        {
-        }
-
-        _socket = null;
+        ResetConnection();
     }
 
     public void Dispose()

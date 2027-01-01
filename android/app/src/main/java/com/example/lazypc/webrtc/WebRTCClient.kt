@@ -64,8 +64,10 @@ class WebRTCClient(
     private var dataChannel:
             DataChannel? = null
     private var secureAuthChannel: DataChannel? = null
+    private var filesChannel: DataChannel? = null
     @Volatile var onSecureAuthText: ((String) -> Unit)? = null
     @Volatile var onControlText: ((String) -> Unit)? = null
+    @Volatile var onFilesBytes: ((ByteArray) -> Unit)? = null
 
     private var statsExecutor: ScheduledExecutorService? = null
 
@@ -217,6 +219,8 @@ class WebRTCClient(
         dataChannel = null
         secureAuthChannel?.close()
         secureAuthChannel = null
+        filesChannel?.close()
+        filesChannel = null
 
         peerConnection?.close()
         peerConnection = null
@@ -324,6 +328,15 @@ class WebRTCClient(
 
                         if (channel.label() == "auth") {
                             attachSecureAuthChannel(channel)
+                            return
+                        }
+                        if (channel.label() == "files") {
+                            attachFilesChannel(channel)
+                            return
+                        }
+                        if (channel.label() != "control") {
+                            Log.w("DATA", "Ignoring unknown DataChannel label=${channel.label()}")
+                            channel.close()
                             return
                         }
                         dataChannel = channel
@@ -517,6 +530,11 @@ class WebRTCClient(
             ?: error("Could not create Secure Link auth DataChannel")
         attachSecureAuthChannel(authChannel)
 
+        // Create the file channel before SDP Offer so no renegotiation is needed.
+        val transferChannel = peerConnection?.createDataChannel("files", DataChannel.Init())
+            ?: error("Could not create file-transfer DataChannel")
+        attachFilesChannel(transferChannel)
+
         return peerConnection!!
     }
 
@@ -536,6 +554,25 @@ class WebRTCClient(
                 buffer.data.get(bytes)
                 val text = String(bytes, StandardCharsets.UTF_8)
                 onSecureAuthText?.invoke(text)
+            }
+        })
+    }
+
+    private fun attachFilesChannel(channel: DataChannel) {
+        filesChannel = channel
+        channel.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
+            override fun onStateChange() {
+                Log.d("LazyPC-Files", "Files DataChannel state=${channel.state()}")
+            }
+            override fun onMessage(buffer: DataChannel.Buffer) {
+                if (!buffer.binary) {
+                    Log.w("LazyPC-Files", "Dropped non-binary message on files channel")
+                    return
+                }
+                val bytes = ByteArray(buffer.data.remaining())
+                buffer.data.get(bytes)
+                onFilesBytes?.invoke(bytes)
             }
         })
     }
@@ -1160,6 +1197,8 @@ class WebRTCClient(
         dataChannel = null
         secureAuthChannel?.close()
         secureAuthChannel = null
+        filesChannel?.close()
+        filesChannel = null
 
         peerConnection?.close()
         peerConnection = null
@@ -1222,6 +1261,17 @@ class WebRTCClient(
         }
 
         return result
+    }
+
+    /** Send one bounded binary file-transfer frame on the dedicated channel. */
+    fun sendFileChunk(data: ByteArray): Boolean {
+        if (data.isEmpty() || data.size > 64 * 1024) return false
+        val channel = filesChannel ?: return false
+        if (channel.state() != DataChannel.State.OPEN) return false
+        // Keep queued file data modest so it cannot build an unbounded backlog
+        // in the shared SCTP transport and compete excessively with control.
+        if (channel.bufferedAmount() > 512L * 1024L) return false
+        return channel.send(DataChannel.Buffer(ByteBuffer.wrap(data), true))
     }
 
     /*

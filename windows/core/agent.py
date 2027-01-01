@@ -25,6 +25,7 @@ from security.trusted.link_runner import run_pairing, serve_sessions
 from security.trusted.pairing_qr import create_pairing_qr, delete_pairing_qr
 
 from webrtc.peer_session import PeerConnection
+from webrtc.file_transfer import FileTransferManager
 
 from ipc.server import WebSocketServer
 from security.trusted.pairing import TrustedDeviceStore
@@ -292,6 +293,11 @@ class Agent:
         self.peer.on_hardware_auth_message = self._handle_hardware_auth_message
         self.peer.on_auth_channel_open = self._on_secure_auth_channel_open
         self.peer.on_auth_message = self._handle_secure_auth_message
+        self.file_transfers = FileTransferManager(
+            send_bytes=self.peer.send_file_chunk,
+            on_event=self._on_file_transfer_event,
+        )
+        self.peer.on_files_event = self.file_transfers.handle_frame
 
         # ============================================================
         # PEER CLOSED CALLBACK
@@ -325,6 +331,19 @@ class Agent:
     # ================================================================
     # AUTH TIMEOUT
     # ================================================================
+
+    async def _on_file_transfer_event(self, event: dict):
+        """Forward file progress to the desktop UI over the existing local IPC."""
+        print("[FILES]", event)
+        try:
+            await self.ipc.send({"type": "file_transfer_event", "event": event})
+        except Exception as error:
+            print("[FILES] Could not forward progress to UI:", error)
+
+    async def send_file_to_phone(self, path: str):
+        if not self.peer.security_authorized:
+            raise PermissionError("Secure Link session is not authorized")
+        return await self.file_transfers.send_file(path)
 
     def _cancel_auth_timeout(self):
         task = self._auth_timeout_task
@@ -1261,6 +1280,18 @@ class Agent:
                 "type": "pc_info",
                 "pc_code": self.signaling.public_pc_code,
             }
+
+        if message_type == "send_file_to_phone":
+            path = str(message.get("path") or "").strip()
+            if not path:
+                return {"type": "file_send_result", "success": False, "error": "Не указан путь к файлу"}
+            if not self.peer.security_authorized:
+                return {"type": "file_send_result", "success": False, "error": "Secure Link session is not authorized"}
+            try:
+                asyncio.get_running_loop().create_task(self.send_file_to_phone(path))
+                return {"type": "file_send_result", "success": True, "accepted": True}
+            except Exception as error:
+                return {"type": "file_send_result", "success": False, "error": str(error)}
 
         if message_type in ("remove_trusted_device", "rename_trusted_device"):
             device_id = str(message.get("device_id") or "").strip()

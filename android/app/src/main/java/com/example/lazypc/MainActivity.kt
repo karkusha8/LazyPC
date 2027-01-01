@@ -3,6 +3,8 @@ package com.example.lazypc
 import com.example.lazypc.ui.screens.HomeScreen
 import com.example.lazypc.ui.screens.ConnectByIdScreen
 import com.example.lazypc.ui.screens.RemoteSessionScreen
+import com.example.lazypc.ui.screens.RemoteFileEntry
+import com.example.lazypc.ui.screens.RecentFileTransfer
 import android.os.Bundle
 import android.hardware.biometrics.BiometricPrompt
 import android.os.CancellationSignal
@@ -18,6 +20,7 @@ import android.content.Intent
 import android.content.ClipboardManager
 import android.content.ClipData
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AlertDialog
 import androidx.lifecycle.lifecycleScope
@@ -70,6 +73,15 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingSecureLinkCodeAccepted: (() -> Unit)? = null
     private var webRtcService: WebRTCForegroundService? = null
+    private var fileTransferStatus by mutableStateOf<String?>(null)
+    private var fileTransferProgress by mutableStateOf<Float?>(null)
+    private var activeRemoteDownloadId by mutableStateOf<String?>(null)
+    private var recentFileTransfers by mutableStateOf<List<RecentFileTransfer>>(emptyList())
+    private var remoteFiles by mutableStateOf<List<RemoteFileEntry>>(emptyList())
+    private var remotePath by mutableStateOf("")
+    private var remoteParentPath by mutableStateOf<String?>(null)
+    private var remoteFilesLoading by mutableStateOf(false)
+    private var remoteNextOffset by mutableIntStateOf(-1)
     private var serviceBound = false
     private var activityResumed = false
     private var clipboardManager: ClipboardManager? = null
@@ -78,6 +90,20 @@ class MainActivity : AppCompatActivity() {
 
     private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
         sendAndroidClipboardIfAuthorized()
+    }
+
+    private val pickFileLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Throwable) { }
+            val service = webRtcService
+            if (service == null || !service.isSecureSessionAuthorized()) {
+                Toast.makeText(this, "Нет авторизованного подключения", Toast.LENGTH_SHORT).show()
+            } else {
+                service.sendFile(uri)
+            }
+        }
     }
 
     private lateinit var trustedPcStore: TrustedPcStore
@@ -365,11 +391,105 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateFileTransferStatus(event: Map<String, Any>) {
+        val type = event["type"]?.toString() ?: return
+        val name = event["name"]?.toString().orEmpty()
+        val size = (event["size"] as? Number)?.toLong() ?: 0L
+        val done = (event["done"] as? Number)?.toLong() ?: 0L
+        val transferId = event["id"]?.toString()?.takeIf { it.isNotBlank() }
+
+        when (type) {
+            "directory_loading" -> {
+                remoteFilesLoading = true
+                val requestedPath = event["path"]?.toString().orEmpty()
+                val offset = (event["offset"] as? Number)?.toInt() ?: 0
+                if (offset == 0) {
+                    remotePath = requestedPath
+                    remoteParentPath = null
+                    remoteFiles = emptyList()
+                    remoteNextOffset = -1
+                }
+            }
+            "directory_listing" -> {
+                remoteFilesLoading = false
+                remotePath = event["path"]?.toString().orEmpty()
+                remoteParentPath = event["parent"]?.toString()?.takeIf { it.isNotBlank() }
+                val offset = (event["offset"] as? Number)?.toInt() ?: 0
+                val rawEntries = event["entries"] as? List<*> ?: emptyList<Any>()
+                val pageEntries = rawEntries.mapNotNull { raw ->
+                    val item = raw as? Map<*, *> ?: return@mapNotNull null
+                    val entryName = item["name"]?.toString() ?: return@mapNotNull null
+                    val entryPath = item["path"]?.toString() ?: return@mapNotNull null
+                    RemoteFileEntry(
+                        name = entryName,
+                        path = entryPath,
+                        isDirectory = item["is_dir"] as? Boolean ?: false,
+                        sizeBytes = (item["size"] as? Number)?.toLong() ?: 0L
+                    )
+                }
+                remoteFiles = if (offset == 0) pageEntries else (remoteFiles + pageEntries).distinctBy { it.path }
+                remoteNextOffset = (event["next_offset"] as? Number)?.toInt() ?: -1
+            }
+            "directory_error" -> {
+                remoteFilesLoading = false
+                fileTransferStatus = "Не удалось открыть папку: ${event["message"] ?: "ошибка доступа"}"
+            }
+            "send_started", "receive_started" -> {
+                fileTransferProgress = if (size > 0) (done.toFloat() / size).coerceIn(0f, 1f) else 0f
+                activeRemoteDownloadId = transferId
+                fileTransferStatus = if (type == "send_started") "Отправка: $name" else if (event["resuming"] == true) "Продолжается загрузка: $name" else "Получение: $name"
+            }
+            "send_progress", "receive_progress" -> {
+                fileTransferProgress = if (size > 0) (done.toFloat() / size).coerceIn(0f, 1f) else null
+                activeRemoteDownloadId = transferId
+                val label = if (type == "send_progress") "Отправка" else "Скачивание"
+                fileTransferStatus = "$label $name — ${if (size > 0) done * 100 / size else 0}%"
+            }
+            "send_complete", "receive_complete" -> {
+                if (activeRemoteDownloadId == transferId) activeRemoteDownloadId = null
+                fileTransferProgress = 1f
+                fileTransferStatus = if (type == "send_complete") "Отправлено: $name" else "Скачано: $name"
+                recentFileTransfers = (listOf(
+                    RecentFileTransfer(
+                        name = name,
+                        direction = if (type == "send_complete") "send" else "receive",
+                        sizeBytes = size,
+                        completedAtMillis = System.currentTimeMillis()
+                    )
+                ) + recentFileTransfers).take(3)
+                Toast.makeText(this, fileTransferStatus, Toast.LENGTH_SHORT).show()
+            }
+            "download_requested" -> {
+                activeRemoteDownloadId = transferId
+                fileTransferProgress = if (done > 0 && size > 0) (done.toFloat() / size).coerceIn(0f, 1f) else 0f
+                fileTransferStatus = if (event["resuming"] == true) "Возобновление загрузки с сохранённого места" else "Запрошен файл с компьютера"
+            }
+            "cancelled" -> {
+                if (transferId == null || activeRemoteDownloadId == transferId) activeRemoteDownloadId = null
+                fileTransferProgress = null
+                fileTransferStatus = "Загрузка отменена"
+            }
+            "error" -> {
+                val wasRemoteDownload = transferId != null && transferId == activeRemoteDownloadId
+                if (wasRemoteDownload) activeRemoteDownloadId = null
+                fileTransferProgress = null
+                val message = event["message"] ?: "неизвестная ошибка"
+                fileTransferStatus = if (wasRemoteDownload) {
+                    "Ошибка скачивания: $message. Частичная загрузка сохранена — нажмите файл ещё раз для повтора."
+                } else "Ошибка передачи: $message"
+            }
+            else -> Unit
+        }
+    }
+
     private fun initializeFromService() {
         val service = webRtcService ?: return
 
         val eglContext = service.eglContext()
         val webrtc = service.webRtcClient()
+        service.onFileTransferEvent = { event ->
+            runOnUiThread { updateFileTransferStatus(event) }
+        }
 
         mouseEmitter = MouseEmitter(webrtc)
 
@@ -548,6 +668,19 @@ class MainActivity : AppCompatActivity() {
 
                     keyboardEngine = keyboardEngine,
                     keyboardEmitter = keyboardEmitter,
+                    onSendFile = { pickFileLauncher.launch(arrayOf("*/*")) },
+                    fileTransferStatus = fileTransferStatus,
+                    fileTransferProgress = fileTransferProgress,
+                    activeRemoteDownloadId = activeRemoteDownloadId,
+                    onCancelRemoteDownload = { id -> webRtcService?.cancelFileTransfer(id) },
+                    recentFileTransfers = recentFileTransfers,
+                    remoteFiles = remoteFiles,
+                    remotePath = remotePath,
+                    remoteParentPath = remoteParentPath,
+                    remoteFilesLoading = remoteFilesLoading,
+                    remoteNextOffset = remoteNextOffset,
+                    onRequestRemoteDirectory = { path, offset -> webRtcService?.requestRemoteDirectory(path, offset) },
+                    onDownloadRemoteFile = { path -> webRtcService?.downloadRemoteFile(path) },
                     mouseSensitivity = appSettings.mouseSensitivity.roundToInt().coerceIn(1, 100),
                     onMouseSensitivityChange = { level ->
                         mouseSensitivity = sensitivityLevelToMultiplier(level.toFloat())

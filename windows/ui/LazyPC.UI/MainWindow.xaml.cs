@@ -9,11 +9,13 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Graphics;
+using Windows.Storage.Pickers;
 
 namespace LazyPC.UI
 {
@@ -42,6 +44,45 @@ namespace LazyPC.UI
         private int _connectionRequestActive;
         private int _pairingDialogActive;
 
+        private sealed class AccessHistoryEntry
+        {
+            public string Device { get; set; } = string.Empty;
+            public string ConnectionId { get; set; } = string.Empty;
+            public bool Accepted { get; set; }
+            public DateTime TimestampUtc { get; set; }
+        }
+
+        private sealed class FileTransferHistoryEntry
+        {
+            public string Name { get; set; } = string.Empty;
+            public string Direction { get; set; } = string.Empty;
+            public string Result { get; set; } = string.Empty;
+            public long Size { get; set; }
+            public DateTime TimestampUtc { get; set; }
+        }
+
+        private sealed class ActiveFileTransfer
+        {
+            public string Key { get; set; } = string.Empty;
+            public string Name { get; set; } = string.Empty;
+            public string Direction { get; set; } = string.Empty;
+            public long Size { get; set; }
+            public long Done { get; set; }
+            public string Type { get; set; } = string.Empty;
+        }
+
+        private readonly List<AccessHistoryEntry> _accessHistory = new();
+        private readonly List<FileTransferHistoryEntry> _fileTransferHistory = new();
+        private readonly Dictionary<string, ActiveFileTransfer> _activeFileTransfers = new();
+        private bool _fileTransferErrorActive;
+        private bool _fileTransferCompletedAttention;
+        private readonly string _fileTransferHistoryPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "LazyPC", "file-transfer-history.json");
+        private readonly string _historyFilePath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "LazyPC", "connection-history.json");
+
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
@@ -50,13 +91,13 @@ namespace LazyPC.UI
         // =========================================================
 
         private static readonly Color LazyPcPurple =
-            ColorHelper.FromArgb(0xFF, 0x72, 0x4B, 0xC7);
+            ColorHelper.FromArgb(0xFF, 0x70, 0x40, 0xD5);
 
         private static readonly Color LazyPcPurpleDark =
-            ColorHelper.FromArgb(0xFF, 0x5E, 0x3C, 0xA8);
+            ColorHelper.FromArgb(0xFF, 0x4F, 0x22, 0xA8);
 
         private static readonly Color LazyPcPurpleLight =
-            ColorHelper.FromArgb(0xFF, 0xF1, 0xEB, 0xFA);
+            ColorHelper.FromArgb(0xFF, 0xEF, 0xE5, 0xFC);
 
         private static readonly Color LazyPcText =
             ColorHelper.FromArgb(0xFF, 0x22, 0x1F, 0x26);
@@ -69,6 +110,10 @@ namespace LazyPC.UI
             this.InitializeComponent();
 
             ApplyLazyPcLightTheme();
+            LoadAccessHistory();
+            RenderAccessHistory();
+            LoadFileTransferHistory();
+            RenderFileTransferHistory();
 
             _ = InitializeIpcAsync();
 
@@ -110,38 +155,17 @@ namespace LazyPC.UI
                 System.Diagnostics.Debug.WriteLine(
                     "[IPC] Connected to Agent"
                 );
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    AgentStatusText.Text = "Agent подключён";
+                    AgentStatusDot.Fill = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0x35, 0xC7, 0x83));
+                });
 
-                // IMPORTANT:
-                // Start the IPC reader BEFORE sending get_pc_info.
-                //
-                // The Agent can send unsolicited messages at any time
-                // (connection_request, pairing_qr, etc.).  The reader
-                // must therefore exist for the entire lifetime of the
-                // pipe and must never depend on a UI button or a pending
-                // request/response operation.
-                //
-                // There must be exactly ONE reader for the pipe.
+                // Start the single IPC receive loop before requesting data.
+                // Otherwise Agent can send trusted_devices, but the UI never reads it.
                 _ipcReceiveTask = ReceiveIpcLoopAsync();
 
-                System.Diagnostics.Debug.WriteLine(
-                    "[IPC] Permanent receive loop STARTED"
-                );
-
-                // This is only a normal request/response message.
-                // It is deliberately sent AFTER the permanent reader
-                // has started.
-                await _ipcClient.SendAsync(
-                    new
-                    {
-                        type = "get_pc_info"
-                    },
-                    _ipcCancellation.Token
-                );
-
-                System.Diagnostics.Debug.WriteLine(
-                    "[IPC] get_pc_info SENT"
-                );
-
+                // New connections are established only through trusted-device pairing.
                 // The UI does not persist Trusted Device state.
                 // Always request the current registry from the Agent when
                 // the UI starts. The Agent is the only component that reads
@@ -167,6 +191,11 @@ namespace LazyPC.UI
                 System.Diagnostics.Debug.WriteLine(
                     $"[IPC] Connection failed: {ex.Message}"
                 );
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    AgentStatusText.Text = "Agent не подключён";
+                    AgentStatusDot.Fill = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xD6, 0x65, 0x65));
+                });
             }
         }
 
@@ -207,43 +236,6 @@ namespace LazyPC.UI
                     string? type =
                         typeProperty.GetString();
 
-                    if (type == "pc_info")
-                    {
-                        var root = message.RootElement;
-
-                        string pcCode =
-                            root.TryGetProperty(
-                                "pc_code",
-                                out var codeProperty)
-                            ? codeProperty.GetString()
-                                ?? string.Empty
-                            : string.Empty;
-
-                        if (
-                            pcCode.Length == 9 &&
-                            long.TryParse(
-                                pcCode,
-                                out _
-                            )
-                        )
-                        {
-                            string formatted =
-                                $"{pcCode[..3]} " +
-                                $"{pcCode[3..6]} " +
-                                $"{pcCode[6..]}";
-
-                            DispatcherQueue.TryEnqueue(
-                                () =>
-                                {
-                                    PcCodeText.Text =
-                                        formatted;
-                                }
-                            );
-                        }
-
-                        continue;
-                    }
-
                     if (type == "trusted_devices")
                     {
                         // Detach the payload from the receive iteration so the
@@ -279,46 +271,6 @@ namespace LazyPC.UI
                             );
                         }
 
-                        continue;
-                    }
-
-                    if (type == "trusted_device_action_result")
-                    {
-                        string rawActionResult = message.RootElement.GetRawText();
-                        DispatcherQueue.TryEnqueue(() =>
-                        {
-                            try
-                            {
-                                using JsonDocument resultDocument = JsonDocument.Parse(rawActionResult);
-                                JsonElement result = resultDocument.RootElement;
-                                bool success = result.TryGetProperty("success", out var successProperty) &&
-                                               successProperty.ValueKind == JsonValueKind.True;
-                                string action = GetJsonString(result, "action");
-                                string error = GetJsonString(result, "error");
-
-                                if (success)
-                                {
-                                    Log($"[IPC] Trusted device action succeeded: {action}");
-                                    _ = _ipcClient.SendAsync(
-                                        new { type = "get_trusted_devices" },
-                                        _ipcCancellation.Token);
-                                }
-                                else
-                                {
-                                    Log($"[IPC] Trusted device action failed: {error}");
-                                    _ = ShowErrorAsync(string.IsNullOrWhiteSpace(error)
-                                        ? "Не удалось изменить доверенное устройство."
-                                        : $"Не удалось выполнить действие: {error}");
-                                    _ = _ipcClient.SendAsync(
-                                        new { type = "get_trusted_devices" },
-                                        _ipcCancellation.Token);
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Log($"[IPC] trusted_device_action_result dispatch failed: {ex}");
-                            }
-                        });
                         continue;
                     }
 
@@ -439,11 +391,94 @@ namespace LazyPC.UI
                             message.RootElement.TryGetProperty("reason", out var reasonProperty)
                                 ? reasonProperty.GetString() ?? "unknown"
                                 : "unknown";
+
                         Log($"[PAIRING] Agent pairing finished: success={success}, reason={reason}");
+
+                        // The Agent's actual completion event is pairing_finished.
+                        // Older UI code waited for pairing_code_result, which the
+                        // Agent does not emit, so a successful pairing timed out
+                        // even though the phone had already been saved.
+                        TaskCompletionSource<string>? pairingSource = null;
+                        string pairingId = string.Empty;
+
+                        lock (_pairingCodeResultLock)
+                        {
+                            if (_pairingCodeResultSource is not null)
+                            {
+                                pairingSource = _pairingCodeResultSource;
+                                pairingId = _activePairingCodeResultId ?? string.Empty;
+                                _pairingCodeResultSource = null;
+                                _activePairingCodeResultId = null;
+                            }
+                        }
+
+                        if (pairingSource is not null)
+                        {
+                            string completion = JsonSerializer.Serialize(new
+                            {
+                                pairing_id = pairingId,
+                                accepted = success,
+                                reason
+                            });
+                            pairingSource.TrySetResult(completion);
+                        }
+
                         _ = _ipcClient.SendAsync(
                             new { type = "get_trusted_devices" },
                             _ipcCancellation.Token
                         );
+                        continue;
+                    }
+
+                    if (type == "trusted_device_action_result")
+                    {
+                        string rawActionResult = message.RootElement.GetRawText();
+                        DispatcherQueue.TryEnqueue(async () =>
+                        {
+                            try
+                            {
+                                using var resultDocument = JsonDocument.Parse(rawActionResult);
+                                var resultRoot = resultDocument.RootElement;
+                                bool success = resultRoot.TryGetProperty("success", out var successValue) && successValue.ValueKind == JsonValueKind.True;
+                                if (!success)
+                                {
+                                    string error = GetJsonString(resultRoot, "error");
+                                    await ShowErrorAsync(string.IsNullOrWhiteSpace(error) ? "Не удалось изменить доверенное устройство." : error);
+                                }
+                                await RefreshTrustedDevicesAsync();
+                            }
+                            catch (Exception ex)
+                            {
+                                Log($"[DEVICES] Action result handling failed: {ex}");
+                            }
+                        });
+                        continue;
+                    }
+
+                    if (type == "file_transfer_event")
+                    {
+                        string rawFileEvent = message.RootElement.TryGetProperty("event", out var fileEventProperty)
+                            ? fileEventProperty.GetRawText()
+                            : "{}";
+                        DispatcherQueue.TryEnqueue(() => UpdateFileTransferUi(rawFileEvent));
+                        continue;
+                    }
+
+                    if (type == "file_send_result")
+                    {
+                        bool accepted = message.RootElement.TryGetProperty("success", out var acceptedProperty) && acceptedProperty.GetBoolean();
+                        if (!accepted)
+                        {
+                            string error = message.RootElement.TryGetProperty("error", out var errorProperty)
+                                ? errorProperty.GetString() ?? "Не удалось начать передачу"
+                                : "Не удалось начать передачу";
+                            DispatcherQueue.TryEnqueue(async () =>
+                            {
+                                _fileTransferErrorActive = true;
+                                UpdateFilesActivityIndicator();
+                                await ShowErrorAsync(error);
+                            });
+                        }
                         continue;
                     }
 
@@ -652,6 +687,13 @@ namespace LazyPC.UI
                     _ipcCancellation.Token
                 );
 
+                string historyDevice = device.GetValueOrDefault("manufacturer", string.Empty);
+                string historyModel = device.GetValueOrDefault("model", string.Empty);
+                if (!string.IsNullOrWhiteSpace(historyModel))
+                    historyDevice = string.IsNullOrWhiteSpace(historyDevice) ? historyModel : $"{historyDevice} {historyModel}";
+                if (string.IsNullOrWhiteSpace(historyDevice))
+                    historyDevice = device.GetValueOrDefault("platform", deviceId);
+                AddAccessHistory(historyDevice, connectionId, accepted);
                 Log("[UI] connection_response sent");
             }
             catch (OperationCanceledException)
@@ -1501,7 +1543,7 @@ namespace LazyPC.UI
             }
             catch (TimeoutException)
             {
-                Log("[PAIRING] Agent did not respond within 15 seconds");
+                Log("[PAIRING] Agent did not send pairing_finished within 8 seconds");
                 await ShowErrorAsync(
                     "The Agent did not respond in time."
                 );
@@ -1973,425 +2015,320 @@ namespace LazyPC.UI
         // TRUSTED DEVICES
         // =========================================================
 
-        private void RenderTrustedDevices(
-            JsonElement root)
+        private void RenderTrustedDevices(JsonElement root)
         {
-            if (!root.TryGetProperty(
-                    "devices",
-                    out var devicesProperty) ||
-                devicesProperty.ValueKind != JsonValueKind.Array)
+            TrustedDevicesPanel.Children.Clear();
+
+            if (root.TryGetProperty("success", out var successValue) &&
+                successValue.ValueKind == JsonValueKind.False)
             {
-                Log(
-                    "[UI] trusted_devices received without a valid devices array"
-                );
+                TrustedDevicesCountText.Text = "Не удалось загрузить список";
+                string error = GetJsonString(root, "error");
+                AddDevicesInfoCard(!string.IsNullOrWhiteSpace(error) ? error : "Проверьте подключение Agent.");
                 return;
             }
 
-            TrustedDevicesPanel.Children.Clear();
+            if (!root.TryGetProperty("devices", out var devicesProperty) ||
+                devicesProperty.ValueKind != JsonValueKind.Array)
+            {
+                TrustedDevicesCountText.Text = "Нет данных от Agent";
+                AddDevicesInfoCard("Agent не вернул список доверенных устройств. Нажмите «Обновить».");
+                Log("[UI] trusted_devices received without a valid devices array");
+                return;
+            }
 
             int count = 0;
-
             foreach (var device in devicesProperty.EnumerateArray())
             {
                 count++;
-
                 string deviceId = GetJsonString(device, "device_id");
+                if (string.IsNullOrWhiteSpace(deviceId)) deviceId = GetJsonString(device, "id");
+                if (string.IsNullOrWhiteSpace(deviceId)) deviceId = GetJsonString(device, "fingerprint");
 
-                string manufacturer = GetJsonString(
-                    device,
-                    "manufacturer"
-                );
+                string manufacturer = GetJsonString(device, "manufacturer");
+                string model = GetJsonString(device, "model");
+                string platform = GetJsonString(device, "platform");
+                string androidVersion = GetJsonString(device, "android_version");
+                string displayName = GetJsonString(device, "display_name");
+                if (string.IsNullOrWhiteSpace(displayName)) displayName = GetJsonString(device, "device_name");
+                if (string.IsNullOrWhiteSpace(displayName)) displayName = GetJsonString(device, "name");
+                string deviceName = !string.IsNullOrWhiteSpace(displayName) ? displayName
+                    : !string.IsNullOrWhiteSpace(manufacturer) && !string.IsNullOrWhiteSpace(model) ? $"{manufacturer} {model}"
+                    : !string.IsNullOrWhiteSpace(model) ? model
+                    : !string.IsNullOrWhiteSpace(manufacturer) ? manufacturer
+                    : !string.IsNullOrWhiteSpace(deviceId) ? $"Устройство {deviceId}"
+                    : "Android устройство";
 
-                string model = GetJsonString(
-                    device,
-                    "model"
-                );
-
-                string platform = GetJsonString(
-                    device,
-                    "platform"
-                );
-
-                string androidVersion = GetJsonString(
-                    device,
-                    "android_version"
-                );
-
-                string displayName = GetJsonString(
-                    device,
-                    "display_name"
-                );
-
-                string deviceName;
-
-                if (!string.IsNullOrWhiteSpace(displayName))
-                {
-                    deviceName = displayName;
-                }
-                else if (
-                    !string.IsNullOrWhiteSpace(manufacturer) &&
-                    !string.IsNullOrWhiteSpace(model))
-                {
-                    deviceName = $"{manufacturer} {model}";
-                }
-                else if (!string.IsNullOrWhiteSpace(model))
-                {
-                    deviceName = model;
-                }
-                else if (!string.IsNullOrWhiteSpace(manufacturer))
-                {
-                    deviceName = manufacturer;
-                }
-                else
-                {
-                    deviceName = "Android устройство";
-                }
-
-                string details =
-                    !string.IsNullOrWhiteSpace(androidVersion)
-                        ? $"{platform} · Android {androidVersion}"
-                        : platform;
-
-                if (string.IsNullOrWhiteSpace(details))
-                {
-                    details = "Trusted Device";
-                }
+                string details = string.IsNullOrWhiteSpace(platform) ? "Доверенное устройство" : platform;
+                if (!string.IsNullOrWhiteSpace(androidVersion)) details += $" · Android {androidVersion}";
+                bool accessEnabled = device.TryGetProperty("enabled", out var enabledValue) &&
+                    (enabledValue.ValueKind == JsonValueKind.True ||
+                     (enabledValue.ValueKind == JsonValueKind.Number && enabledValue.TryGetInt32(out int enabledNumber) && enabledNumber != 0));
+                // Access state is shown as a compact colored badge, not buried in metadata.
 
                 var card = new Border
                 {
-                    Padding = new Thickness(18),
-                    CornerRadius = new CornerRadius(16),
-                    Background =
-                        (Brush)((FrameworkElement)Content).Resources["CardBgSoft"],
-                    BorderBrush =
-                        (Brush)((FrameworkElement)Content).Resources["Border"],
-                    BorderThickness = new Thickness(1),
-                    Margin = new Thickness(0, 0, 0, 10)
+                    Padding = new Thickness(16),
+                    CornerRadius = new CornerRadius(12),
+                    Background = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xF5, 0xEF, 0xFD)),
+                    BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xE8, 0xDA, 0xF8)),
+                    BorderThickness = new Thickness(1)
                 };
-
                 var grid = new Grid();
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-                grid.ColumnDefinitions.Add(
-                    new ColumnDefinition
-                    {
-                        Width = GridLength.Auto
-                    }
-                );
-
-                grid.ColumnDefinitions.Add(
-                    new ColumnDefinition
-                    {
-                        Width = new GridLength(1, GridUnitType.Star)
-                    }
-                );
-
-                grid.ColumnDefinitions.Add(
-                    new ColumnDefinition
-                    {
-                        Width = GridLength.Auto
-                    }
-                );
-
-                // Fourth column: contextual actions (three-dot menu).
-                grid.ColumnDefinitions.Add(
-                    new ColumnDefinition
-                    {
-                        Width = GridLength.Auto
-                    }
-                );
-
-                var iconBorder = new Border
+                var icon = new Border
                 {
-                    Width = 46,
-                    Height = 46,
-                    CornerRadius = new CornerRadius(14),
-                    Background =
-                        (Brush)((FrameworkElement)Content).Resources["PurpleSoft"]
+                    Width = 44, Height = 44, CornerRadius = new CornerRadius(12),
+                    Background = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xEF, 0xE5, 0xFC)),
+                    Child = new FontIcon { Glyph = "\uE8EA", FontSize = 21, Foreground = new SolidColorBrush(LazyPcPurpleDark),
+                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center }
                 };
+                Grid.SetColumn(icon, 0);
+                grid.Children.Add(icon);
 
-                iconBorder.Child = new FontIcon
-                {
-                    Glyph = "\uE8EA",
-                    FontSize = 22,
-                    Foreground =
-                        (Brush)((FrameworkElement)Content).Resources["PurpleDark"],
-                    HorizontalAlignment =
-                        HorizontalAlignment.Center,
-                    VerticalAlignment =
-                        VerticalAlignment.Center
-                };
-
-                Grid.SetColumn(iconBorder, 0);
-                grid.Children.Add(iconBorder);
-
-                var textPanel = new StackPanel
-                {
-                    Margin = new Thickness(14, 0, 14, 0),
-                    VerticalAlignment =
-                        VerticalAlignment.Center,
-                    Spacing = 2
-                };
-
-                var deviceNameText = new TextBlock
-                {
-                    Text = deviceName,
-                    FontSize = 15,
-                    FontWeight =
-                        Microsoft.UI.Text.FontWeights.SemiBold,
-                    Foreground =
-                        (Brush)((FrameworkElement)Content).Resources["Text"]
-                };
-                textPanel.Children.Add(deviceNameText);
-
-                textPanel.Children.Add(
-                    new TextBlock
-                    {
-                        Text = details,
-                        FontSize = 13,
-                        Foreground =
-                            (Brush)((FrameworkElement)Content).Resources["TextSecondary"]
-                    }
-                );
-
+                var textPanel = new StackPanel { Margin = new Thickness(13, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center, Spacing = 3 };
+                textPanel.Children.Add(new TextBlock { Text = deviceName, FontSize = 15, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = new SolidColorBrush(LazyPcText) });
+                textPanel.Children.Add(new TextBlock { Text = details, FontSize = 12, Foreground = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0x78, 0x6D, 0x89)) });
                 Grid.SetColumn(textPanel, 1);
                 grid.Children.Add(textPanel);
 
-                var trustedBadge = new Border
+                var accessBadge = new Border
                 {
-                    Padding = new Thickness(10, 5, 10, 5),
-                    CornerRadius = new CornerRadius(8),
-                    Background =
-                        (Brush)((FrameworkElement)Content).Resources["PurpleSoft"],
-                    VerticalAlignment =
-                        VerticalAlignment.Center
-                };
-
-                trustedBadge.Child = new TextBlock
-                {
-                    Text = "Доверенное",
-                    FontSize = 12,
-                    Foreground =
-                        (Brush)((FrameworkElement)Content).Resources["PurpleDark"]
-                };
-
-                Grid.SetColumn(trustedBadge, 2);
-                grid.Children.Add(trustedBadge);
-
-                // Context menu for a trusted device. These handlers currently
-                // implement the UI interaction; persistence will be connected
-                // to Agent IPC in the next step.
-                var deviceActions = new MenuFlyout();
-
-                var renameItem = new MenuFlyoutItem
-                {
-                    Text = "Переименовать",
-                    Icon = new FontIcon
-                    {
-                        Glyph = "\uE70F",
-                        FontSize = 14
-                    }
-                };
-
-                var removeItem = new MenuFlyoutItem
-                {
-                    Text = "Удалить из доверенных",
-                    Icon = new FontIcon
-                    {
-                        Glyph = "\uE74D",
-                        FontSize = 14
-                    }
-                };
-                removeItem.Foreground =
-                    new SolidColorBrush(
-                        ColorHelper.FromArgb(0xFF, 0xC4, 0x2B, 0x35));
-
-                deviceActions.Items.Add(renameItem);
-                deviceActions.Items.Add(new MenuFlyoutSeparator());
-                deviceActions.Items.Add(removeItem);
-
-                renameItem.Click += async (_, _) =>
-                {
-                    string? newName = await ShowRenameTrustedDeviceDialogAsync(deviceName);
-                    if (newName is null || string.IsNullOrWhiteSpace(deviceId))
-                        return;
-
-                    try
-                    {
-                        await _ipcClient.SendAsync(
-                            new { type = "rename_trusted_device", device_id = deviceId, display_name = newName },
-                            _ipcCancellation.Token);
-                        Log($"[IPC] rename_trusted_device sent for {deviceId}");
-                    }
-                    catch (Exception ex)
-                    {
-                        Log($"[IPC] Failed to send rename request: {ex}");
-                        await ShowErrorAsync($"Не удалось отправить запрос на переименование.\n{ex.Message}");
-                    }
-                };
-
-                removeItem.Click += async (_, _) =>
-                {
-                    bool confirmed = await ShowRemoveTrustedDeviceDialogAsync(deviceName);
-                    if (!confirmed || string.IsNullOrWhiteSpace(deviceId))
-                        return;
-
-                    try
-                    {
-                        await _ipcClient.SendAsync(
-                            new { type = "remove_trusted_device", device_id = deviceId },
-                            _ipcCancellation.Token);
-                        Log($"[IPC] remove_trusted_device sent for {deviceId}");
-                    }
-                    catch (Exception ex)
-                    {
-                        Log($"[IPC] Failed to send remove request: {ex}");
-                        await ShowErrorAsync($"Не удалось отправить запрос на удаление.\n{ex.Message}");
-                    }
-                };
-
-                var actionsButton = new Button
-                {
-                    Width = 36,
-                    Height = 36,
-                    Padding = new Thickness(0),
-                    Content = new FontIcon
-                    {
-                        Glyph = "\uE712",
-                        FontSize = 16,
-                        Foreground =
-                            (Brush)((FrameworkElement)Content).Resources["TextSecondary"]
-                    },
-                    Background = new SolidColorBrush(Colors.Transparent),
-                    BorderThickness = new Thickness(0),
-                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(11, 6, 11, 6),
+                    CornerRadius = new CornerRadius(12),
+                    Background = new SolidColorBrush(accessEnabled
+                        ? ColorHelper.FromArgb(0xFF, 0xE2, 0xF6, 0xEC)
+                        : ColorHelper.FromArgb(0xFF, 0xF0, 0xE9, 0xF8)),
                     VerticalAlignment = VerticalAlignment.Center,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Flyout = deviceActions
+                    Child = new TextBlock
+                    {
+                        Text = accessEnabled ? "Разрешён" : "Приостановлен",
+                        FontSize = 12,
+                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        Foreground = new SolidColorBrush(accessEnabled
+                            ? ColorHelper.FromArgb(0xFF, 0x16, 0x83, 0x5B)
+                            : ColorHelper.FromArgb(0xFF, 0x76, 0x61, 0x91))
+                    }
                 };
-                ToolTipService.SetToolTip(actionsButton, "Действия устройства");
+                Grid.SetColumn(accessBadge, 2);
+                grid.Children.Add(accessBadge);
 
-                Grid.SetColumn(actionsButton, 3);
-                grid.Children.Add(actionsButton);
+                var actions = new MenuFlyout();
+                var renameItem = new MenuFlyoutItem { Text = "Переименовать", Icon = new FontIcon { Glyph = "\uE70F" } };
+                var removeItem = new MenuFlyoutItem { Text = "Отозвать доступ", Icon = new FontIcon { Glyph = "\uE74D" } };
+                removeItem.Foreground = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xC4, 0x2B, 0x35));
+                renameItem.Click += async (_, _) => await RenameTrustedDeviceAsync(deviceId, deviceName);
+                removeItem.Click += async (_, _) => await RemoveTrustedDeviceAsync(deviceId, deviceName);
+                actions.Items.Add(renameItem);
+                actions.Items.Add(new MenuFlyoutSeparator());
+                actions.Items.Add(removeItem);
 
+                var actionButton = new Button
+                {
+                    Width = 38, Height = 38, Padding = new Thickness(0),
+                    Content = new FontIcon { Glyph = "\uE712", FontSize = 16 },
+                    Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0),
+                    Flyout = actions, VerticalAlignment = VerticalAlignment.Center
+                };
+                ToolTipService.SetToolTip(actionButton, "Управление доступом устройства");
+                Grid.SetColumn(actionButton, 3);
+                grid.Children.Add(actionButton);
                 card.Child = grid;
                 TrustedDevicesPanel.Children.Add(card);
             }
 
+            TrustedDevicesCountText.Text = count switch
+            {
+                0 => "Нет добавленных устройств",
+                1 => "1 доверенное устройство",
+                _ => $"{count} доверенных устройств"
+            };
             if (count == 0)
-            {
-                var emptyCard = new Border
-                {
-                    Padding = new Thickness(18),
-                    CornerRadius = new CornerRadius(16),
-                    Background =
-                        (Brush)((FrameworkElement)Content).Resources["CardBgSoft"],
-                    BorderBrush =
-                        (Brush)((FrameworkElement)Content).Resources["Border"],
-                    BorderThickness = new Thickness(1)
-                };
+                AddDevicesInfoCard("Здесь появятся телефоны, которые вы добавили через «Добавить устройство». Запросы на подключение будут появляться отдельно только при их поступлении.");
 
-                emptyCard.Child = new TextBlock
-                {
-                    Text = "Нет доверенных устройств",
-                    FontSize = 14,
-                    Foreground =
-                        (Brush)((FrameworkElement)Content).Resources["TextSecondary"],
-                    HorizontalAlignment =
-                        HorizontalAlignment.Center
-                };
-
-                TrustedDevicesPanel.Children.Add(emptyCard);
-            }
-
-            Log(
-                $"[UI] Trusted Devices rendered: {count}"
-            );
+            Log($"[UI] Trusted Devices rendered: {count}");
         }
 
-        private async Task<string?> ShowRenameTrustedDeviceDialogAsync(string currentName)
+        private void AddDevicesInfoCard(string message)
         {
-            var nameBox = new TextBox
+            TrustedDevicesPanel.Children.Add(new Border
             {
-                Text = currentName,
-                PlaceholderText = "Название устройства",
-                MaxLength = 64,
-                MinWidth = 320
-            };
-
-            var validationText = new TextBlock
-            {
-                Text = string.Empty,
-                FontSize = 12,
-                Foreground = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xC4, 0x2B, 0x35)),
-                TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap
-            };
-
-            var content = new StackPanel { Spacing = 8 };
-            content.Children.Add(new TextBlock
-            {
-                Text = "Укажите новое имя для этого доверенного устройства.",
-                TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap
+                Padding = new Thickness(16), CornerRadius = new CornerRadius(12),
+                Background = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xF7, 0xF2, 0xFD)),
+                BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xE8, 0xDA, 0xF8)),
+                BorderThickness = new Thickness(1),
+                Child = new TextBlock { Text = message, TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap,
+                    FontSize = 13, Foreground = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0x78, 0x6D, 0x89)) }
             });
-            content.Children.Add(nameBox);
-            content.Children.Add(validationText);
-
-            var dialog = new ContentDialog
-            {
-                Title = "Переименовать устройство",
-                Content = content,
-                PrimaryButtonText = "Сохранить",
-                CloseButtonText = "Отмена",
-                DefaultButton = ContentDialogButton.Primary,
-                XamlRoot = Content?.XamlRoot
-            };
-
-            if (dialog.XamlRoot is null)
-            {
-                await ShowErrorAsync("Не удалось открыть окно переименования.");
-                return null;
-            }
-
-            string? result = null;
-            dialog.PrimaryButtonClick += (_, args) =>
-            {
-                string candidate = nameBox.Text.Trim();
-                if (string.IsNullOrWhiteSpace(candidate))
-                {
-                    validationText.Text = "Введите название устройства.";
-                    args.Cancel = true;
-                    return;
-                }
-
-                result = candidate;
-            };
-
-            await dialog.ShowAsync();
-            return result;
         }
 
-        private async Task<bool> ShowRemoveTrustedDeviceDialogAsync(string deviceName)
+        private async Task RefreshTrustedDevicesAsync()
         {
-            var dialog = new ContentDialog
-            {
-                Title = "Удалить доверенное устройство?",
-                Content = new TextBlock
-                {
-                    Text = $"Устройство «{deviceName}» будет удалено из списка доверенных. Продолжить?",
-                    TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap
-                },
-                PrimaryButtonText = "Удалить",
-                CloseButtonText = "Отмена",
-                DefaultButton = ContentDialogButton.Close,
-                XamlRoot = Content?.XamlRoot
-            };
+            TrustedDevicesCountText.Text = "Обновление списка…";
+            await _ipcClient.SendAsync(new { type = "get_trusted_devices" }, _ipcCancellation.Token);
+        }
 
-            if (dialog.XamlRoot is null)
+        private async void RefreshTrustedDevices_Click(object sender, RoutedEventArgs e)
+        {
+            try { await RefreshTrustedDevicesAsync(); }
+            catch (Exception ex) { await ShowErrorAsync($"Не удалось обновить устройства:\n{ex.Message}"); }
+        }
+
+        private async Task RenameTrustedDeviceAsync(string deviceId, string currentName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId))
             {
-                await ShowErrorAsync("Не удалось открыть подтверждение удаления.");
-                return false;
+                await ShowErrorAsync("Agent не передал идентификатор устройства; переименование недоступно.");
+                return;
+            }
+            var input = new TextBox { Text = currentName, PlaceholderText = "Название устройства", MaxLength = 64 };
+            var dialog = new ContentDialog { Title = "Переименовать устройство", Content = input,
+                PrimaryButtonText = "Сохранить", CloseButtonText = "Отмена", DefaultButton = ContentDialogButton.Primary,
+                XamlRoot = Content.XamlRoot };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            string newName = input.Text.Trim();
+            if (newName.Length == 0) { await ShowErrorAsync("Название не может быть пустым."); return; }
+            await _ipcClient.SendAsync(new { type = "rename_trusted_device", device_id = deviceId, display_name = newName }, _ipcCancellation.Token);
+        }
+
+        private async Task RemoveTrustedDeviceAsync(string deviceId, string deviceName)
+        {
+            if (string.IsNullOrWhiteSpace(deviceId))
+            {
+                await ShowErrorAsync("Agent не передал идентификатор устройства; отзыв доступа невозможен.");
+                return;
+            }
+            var dialog = new ContentDialog { Title = "Отозвать доступ?",
+                Content = $"Устройство «{deviceName}» больше не сможет подключаться как доверенное.",
+                PrimaryButtonText = "Отозвать", CloseButtonText = "Отмена", DefaultButton = ContentDialogButton.Close,
+                XamlRoot = Content.XamlRoot };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            await _ipcClient.SendAsync(new { type = "remove_trusted_device", device_id = deviceId }, _ipcCancellation.Token);
+        }
+
+        private void SetNavigationState(bool filesSelected)
+        {
+            var selectedBackground = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xE9, 0xDD, 0xFC));
+            var selectedForeground = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0x5B, 0x2C, 0xB7));
+            var idleBackground = new SolidColorBrush(ColorHelper.FromArgb(0x00, 0x00, 0x00, 0x00));
+            var idleForeground = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0x21, 0x16, 0x33));
+
+            HomeNavButton.Background = filesSelected ? idleBackground : selectedBackground;
+            HomeNavButton.Foreground = filesSelected ? idleForeground : selectedForeground;
+            FilesNavButton.Background = filesSelected ? selectedBackground : idleBackground;
+            FilesNavButton.Foreground = filesSelected ? selectedForeground : idleForeground;
+        }
+
+        private void ShowHomeContent()
+        {
+            DevicesSection.Visibility = Visibility.Visible;
+            HistorySection.Visibility = Visibility.Collapsed;
+            FilesSection.Visibility = Visibility.Collapsed;
+            SetNavigationState(false);
+        }
+
+        private void NavigateHome_Click(object sender, RoutedEventArgs e)
+        {
+            ShowHomeContent();
+            MainScrollViewer.ChangeView(null, 0, null);
+        }
+
+        private void NavigateDevices_Click(object sender, RoutedEventArgs e)
+        {
+            ShowHomeContent();
+            DevicesSection.StartBringIntoView();
+        }
+
+        private void NavigateHistory_Click(object sender, RoutedEventArgs e)
+        {
+            // Access history is intentionally not exposed in the lightweight desktop UI.
+            ShowHomeContent();
+        }
+
+        private void NavigateFiles_Click(object sender, RoutedEventArgs e)
+        {
+            // Opening Files acknowledges completed/error notifications.
+            // Active transfers keep the green indicator visible.
+            if (_activeFileTransfers.Count == 0)
+            {
+                _fileTransferErrorActive = false;
+                _fileTransferCompletedAttention = false;
             }
 
-            return await dialog.ShowAsync() == ContentDialogResult.Primary;
+            DevicesSection.Visibility = Visibility.Collapsed;
+            HistorySection.Visibility = Visibility.Collapsed;
+            FilesSection.Visibility = Visibility.Visible;
+            SetNavigationState(true);
+            MainScrollViewer.ChangeView(null, 0, null);
+            FilesSection.StartBringIntoView();
+            RenderActiveFileTransfers();
+            RenderFileTransferHistory();
+            UpdateFilesActivityIndicator();
+        }
+
+        private Task ShowToastlessInfoAsync(string message)
+        {
+            Log($"[UI] {message}");
+            return Task.CompletedTask;
+        }
+
+        private void LoadAccessHistory()
+        {
+            try
+            {
+                if (!File.Exists(_historyFilePath)) return;
+                var loaded = JsonSerializer.Deserialize<List<AccessHistoryEntry>>(File.ReadAllText(_historyFilePath));
+                if (loaded is not null) _accessHistory.AddRange(loaded.Take(100));
+            }
+            catch (Exception ex) { Log($"[HISTORY] Could not load history: {ex.Message}"); }
+        }
+
+        private void AddAccessHistory(string device, string connectionId, bool accepted)
+        {
+            _accessHistory.Insert(0, new AccessHistoryEntry { Device = device, ConnectionId = connectionId,
+                Accepted = accepted, TimestampUtc = DateTime.UtcNow });
+            if (_accessHistory.Count > 100) _accessHistory.RemoveRange(100, _accessHistory.Count - 100);
+            try
+            {
+                string? directory = Path.GetDirectoryName(_historyFilePath);
+                if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+                File.WriteAllText(_historyFilePath, JsonSerializer.Serialize(_accessHistory, new JsonSerializerOptions { WriteIndented = true }));
+            }
+            catch (Exception ex) { Log($"[HISTORY] Could not save history: {ex.Message}"); }
+            RenderAccessHistory();
+        }
+
+        private void RenderAccessHistory()
+        {
+            if (HistoryPanel is null) return;
+            HistoryPanel.Children.Clear();
+            if (_accessHistory.Count == 0)
+            {
+                HistoryPanel.Children.Add(new TextBlock { Text = "Пока нет обработанных запросов на подключение.",
+                    FontSize = 13, Opacity = 0.58, Margin = new Thickness(0, 4, 0, 0) });
+                return;
+            }
+            foreach (var item in _accessHistory.Take(12))
+            {
+                var row = new Grid { Margin = new Thickness(14, 10, 14, 10) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var info = new StackPanel { Spacing = 3 };
+                info.Children.Add(new TextBlock { Text = item.Device, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 14 });
+                info.Children.Add(new TextBlock { Text = item.TimestampUtc.ToLocalTime().ToString("dd.MM.yyyy HH:mm"), FontSize = 12, Opacity = 0.58 });
+                Grid.SetColumn(info, 0); row.Children.Add(info);
+                var state = new TextBlock { Text = item.Accepted ? "Разрешено" : "Отклонено", FontSize = 12,
+                    Foreground = new SolidColorBrush(item.Accepted ? ColorHelper.FromArgb(0xFF, 0x1A, 0x9B, 0x65) : ColorHelper.FromArgb(0xFF, 0xC4, 0x42, 0x42)),
+                    VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetColumn(state, 1); row.Children.Add(state);
+                HistoryPanel.Children.Add(new Border { Child = row, CornerRadius = new CornerRadius(10),
+                    Background = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xF5, 0xEF, 0xFD)),
+                    BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xE8, 0xDA, 0xF8)), BorderThickness = new Thickness(1) });
+            }
         }
 
         private static string GetJsonString(
@@ -2408,6 +2345,264 @@ namespace LazyPC.UI
             return property.ValueKind == JsonValueKind.String
                 ? property.GetString() ?? string.Empty
                 : string.Empty;
+        }
+
+        private void LoadFileTransferHistory()
+        {
+            try
+            {
+                if (!File.Exists(_fileTransferHistoryPath)) return;
+                var loaded = JsonSerializer.Deserialize<List<FileTransferHistoryEntry>>(
+                    File.ReadAllText(_fileTransferHistoryPath));
+                if (loaded is not null) _fileTransferHistory.AddRange(loaded.Take(100));
+            }
+            catch (Exception ex) { Log($"[FILES] Could not load transfer history: {ex.Message}"); }
+        }
+
+        private void SaveFileTransferHistory()
+        {
+            try
+            {
+                string? directory = Path.GetDirectoryName(_fileTransferHistoryPath);
+                if (!string.IsNullOrWhiteSpace(directory)) Directory.CreateDirectory(directory);
+                File.WriteAllText(_fileTransferHistoryPath,
+                    JsonSerializer.Serialize(_fileTransferHistory,
+                        new JsonSerializerOptions { WriteIndented = true }));
+            }
+            catch (Exception ex) { Log($"[FILES] Could not save transfer history: {ex.Message}"); }
+        }
+
+        private void AddFileTransferHistory(ActiveFileTransfer transfer, string result)
+        {
+            _fileTransferHistory.Insert(0, new FileTransferHistoryEntry
+            {
+                Name = transfer.Name, Direction = transfer.Direction, Result = result,
+                Size = transfer.Size, TimestampUtc = DateTime.UtcNow
+            });
+            if (_fileTransferHistory.Count > 100)
+                _fileTransferHistory.RemoveRange(100, _fileTransferHistory.Count - 100);
+            SaveFileTransferHistory();
+            RenderFileTransferHistory();
+        }
+
+        private static string FormatFileSize(long bytes)
+        {
+            if (bytes < 0) return "—";
+            string[] units = { "Б", "КБ", "МБ", "ГБ", "ТБ" };
+            double value = bytes;
+            int unit = 0;
+            while (value >= 1024 && unit < units.Length - 1) { value /= 1024; unit++; }
+            return $"{value:0.#} {units[unit]}";
+        }
+
+        private void UpdateFileTransferUi(string rawEvent)
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(rawEvent);
+                var root = document.RootElement;
+                string type = root.TryGetProperty("type", out var typeValue) ? typeValue.GetString() ?? "" : "";
+                string name = root.TryGetProperty("name", out var nameValue) ? nameValue.GetString() ?? "file" : "file";
+                long size = root.TryGetProperty("size", out var sizeValue) && sizeValue.TryGetInt64(out var parsedSize) ? parsedSize : 0;
+                long done = root.TryGetProperty("done", out var doneValue) && doneValue.TryGetInt64(out var parsedDone) ? parsedDone : 0;
+                string transferId = root.TryGetProperty("transfer_id", out var idValue) ? idValue.GetString() ?? "" : "";
+                string key = !string.IsNullOrWhiteSpace(transferId) ? transferId : name;
+                string direction = type.StartsWith("receive_", StringComparison.Ordinal) ? "Получение с телефона" : "Отправка на телефон";
+
+                if (type is "send_started" or "receive_started")
+                {
+                    _fileTransferErrorActive = false;
+                    _activeFileTransfers[key] = new ActiveFileTransfer
+                    {
+                        Key = key, Name = name, Direction = direction, Size = size, Done = done, Type = type
+                    };
+                }
+                else if (type is "send_progress" or "receive_progress")
+                {
+                    if (!_activeFileTransfers.TryGetValue(key, out var transfer))
+                    {
+                        transfer = new ActiveFileTransfer { Key = key, Name = name, Direction = direction };
+                        _activeFileTransfers[key] = transfer;
+                    }
+                    transfer.Name = name; transfer.Direction = direction;
+                    if (size > 0) transfer.Size = size;
+                    transfer.Done = Math.Max(0, done); transfer.Type = type;
+                }
+                else if (type is "send_complete" or "receive_complete" or "error")
+                {
+                    if (!_activeFileTransfers.TryGetValue(key, out var transfer))
+                        transfer = new ActiveFileTransfer { Key = key, Name = name, Direction = direction, Size = size, Done = done };
+                    if (size > 0) transfer.Size = size;
+                    if (done > 0) transfer.Done = done;
+                    _activeFileTransfers.Remove(key);
+                    if (type is "send_complete" or "receive_complete")
+                        _fileTransferCompletedAttention = true;
+                    AddFileTransferHistory(transfer, type == "error" ? "Ошибка" : "Успешно");
+                    _fileTransferErrorActive = type == "error";
+                }
+                else return;
+
+                string status = type switch
+                {
+                    "send_started" or "send_progress" => $"Отправка на телефон: {name}",
+                    "receive_started" or "receive_progress" => $"Получение с телефона: {name}",
+                    "send_complete" => $"Отправлено на телефон: {name}",
+                    "receive_complete" => $"Получено с телефона: {name}",
+                    "error" => $"Ошибка передачи: {name}",
+                    _ => ""
+                };
+                if (!string.IsNullOrWhiteSpace(status))
+                {
+                    FileTransferStatusText.Text = status;
+                    FileTransferProgressBar.Value = size > 0
+                        ? Math.Clamp(done * 100.0 / size, 0.0, 100.0)
+                        : (type.EndsWith("complete", StringComparison.Ordinal) ? 100 : 0);
+                    FileTransferProgressBar.Visibility = type == "error" ? Visibility.Collapsed : Visibility.Visible;
+                }
+
+                RenderActiveFileTransfers();
+                UpdateFilesActivityIndicator();
+            }
+            catch (Exception ex) { Log($"[FILES] Invalid progress event: {ex.Message}"); }
+        }
+
+        private void UpdateFilesActivityIndicator()
+        {
+            if (FilesActivityDot is null) return;
+
+            if (_fileTransferErrorActive)
+                FilesActivityDot.Fill = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xE0, 0x52, 0x52));
+            else if (_activeFileTransfers.Count > 0 || _fileTransferCompletedAttention)
+                FilesActivityDot.Fill = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0x28, 0xB8, 0x79));
+            else
+                FilesActivityDot.Fill = new SolidColorBrush(ColorHelper.FromArgb(0x00, 0x00, 0x00, 0x00));
+        }
+
+        private void RenderActiveFileTransfers()
+        {
+            if (ActiveTransfersPanel is null) return;
+            ActiveTransfersPanel.Children.Clear();
+            ActiveTransfersCountText.Text = _activeFileTransfers.Count == 0
+                ? "Нет активных передач" : $"{_activeFileTransfers.Count} активн.";
+            if (_activeFileTransfers.Count == 0)
+            {
+                ActiveTransfersPanel.Children.Add(new TextBlock
+                {
+                    Text = "Сейчас файлы не передаются.", FontSize = 13, Opacity = 0.58,
+                    Margin = new Thickness(2, 4, 2, 4)
+                });
+                return;
+            }
+
+            foreach (var transfer in _activeFileTransfers.Values.ToList())
+            {
+                double percent = transfer.Size > 0 ? Math.Clamp(transfer.Done * 100.0 / transfer.Size, 0, 100) : 0;
+                var card = new Border
+                {
+                    Padding = new Thickness(14), CornerRadius = new CornerRadius(12),
+                    Background = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xFA, 0xF8, 0xFD)),
+                    BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xE8, 0xE2, 0xF0)),
+                    BorderThickness = new Thickness(1)
+                };
+                var stack = new StackPanel { Spacing = 8 };
+                var header = new Grid();
+                header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var title = new StackPanel { Spacing = 2 };
+                title.Children.Add(new TextBlock { Text = transfer.Name, FontSize = 14, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+                title.Children.Add(new TextBlock { Text = $"{transfer.Direction} · {FormatFileSize(transfer.Size)}", FontSize = 12, Opacity = 0.58 });
+                Grid.SetColumn(title, 0); header.Children.Add(title);
+                var percentText = new TextBlock
+                {
+                    Text = transfer.Size > 0 ? $"{percent:0}%" : "…",
+                    Foreground = new SolidColorBrush(LazyPcPurple),
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Grid.SetColumn(percentText, 1); header.Children.Add(percentText);
+                stack.Children.Add(header);
+                stack.Children.Add(new ProgressBar { Minimum = 0, Maximum = 100, Value = percent, Height = 6 });
+                stack.Children.Add(new TextBlock { Text = $"{FormatFileSize(transfer.Done)} из {FormatFileSize(transfer.Size)}", FontSize = 11, Opacity = 0.55 });
+                card.Child = stack;
+                ActiveTransfersPanel.Children.Add(card);
+            }
+        }
+
+        private void RenderFileTransferHistory()
+        {
+            if (FileTransferHistoryPanel is null) return;
+            FileTransferHistoryPanel.Children.Clear();
+            if (_fileTransferHistory.Count == 0)
+            {
+                FileTransferHistoryPanel.Children.Add(new TextBlock
+                {
+                    Text = "История передач пока пуста.", FontSize = 13, Opacity = 0.58,
+                    Margin = new Thickness(2, 4, 2, 4)
+                });
+                return;
+            }
+
+            foreach (var item in _fileTransferHistory.Take(30))
+            {
+                var row = new Grid { Margin = new Thickness(12, 10, 12, 10) };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                bool failed = item.Result == "Ошибка";
+                row.Children.Add(new FontIcon
+                {
+                    Glyph = failed ? "\uE783" : "\uE8A5", FontSize = 18,
+                    Foreground = new SolidColorBrush(failed
+                        ? ColorHelper.FromArgb(0xFF, 0xD6, 0x65, 0x65)
+                        : ColorHelper.FromArgb(0xFF, 0x28, 0xA8, 0x72)),
+                    VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0)
+                });
+                var info = new StackPanel { Spacing = 2 };
+                info.Children.Add(new TextBlock { Text = item.Name, FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+                info.Children.Add(new TextBlock
+                {
+                    Text = $"{item.Direction} · {FormatFileSize(item.Size)} · {item.TimestampUtc.ToLocalTime():dd.MM.yyyy HH:mm}",
+                    FontSize = 11, Opacity = 0.58
+                });
+                Grid.SetColumn(info, 1); row.Children.Add(info);
+                var result = new TextBlock
+                {
+                    Text = item.Result, FontSize = 12,
+                    Foreground = new SolidColorBrush(failed
+                        ? ColorHelper.FromArgb(0xFF, 0xD6, 0x65, 0x65)
+                        : ColorHelper.FromArgb(0xFF, 0x28, 0xA8, 0x72)),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                Grid.SetColumn(result, 2); row.Children.Add(result);
+                FileTransferHistoryPanel.Children.Add(new Border
+                {
+                    Child = row, CornerRadius = new CornerRadius(10),
+                    Background = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xF5, 0xEF, 0xFD)),
+                    BorderBrush = new SolidColorBrush(ColorHelper.FromArgb(0xFF, 0xE8, 0xDA, 0xF8)),
+                    BorderThickness = new Thickness(1)
+                });
+            }
+        }
+
+        private async void SendFileToPhone_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                var picker = new FileOpenPicker();
+                picker.FileTypeFilter.Add("*");
+                IntPtr hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+                WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+                var file = await picker.PickSingleFileAsync();
+                if (file is null) return;
+                await _ipcClient.SendAsync(new { type = "send_file_to_phone", path = file.Path }, _ipcCancellation.Token);
+                Log($"[FILES] Send request queued: {file.Name}");
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                Log($"[FILES] Could not start file transfer: {ex}");
+                await ShowErrorAsync($"Не удалось отправить файл:\n{ex.Message}");
+            }
         }
 
         // =========================================================

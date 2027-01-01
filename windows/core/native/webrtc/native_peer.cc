@@ -126,6 +126,7 @@ bool PreferH264ForVideoTransceivers() {
 
 webrtc::scoped_refptr<webrtc::DataChannelInterface> g_control_channel;
 webrtc::scoped_refptr<webrtc::DataChannelInterface> g_auth_channel;
+webrtc::scoped_refptr<webrtc::DataChannelInterface> g_files_channel;
 
 webrtc::scoped_refptr<webrtc::VideoTrackSourceInterface> g_video_source;
 webrtc::scoped_refptr<webrtc::VideoTrackInterface> g_video_track;
@@ -369,6 +370,26 @@ struct Event {
 std::mutex g_event_mutex;
 std::deque<Event> g_events;
 
+// File traffic has its own queue and byte budget. Overflow drops the newest
+// file event (never evicts control/auth events) so memory stays bounded.
+std::mutex g_files_event_mutex;
+std::deque<Event> g_files_events;
+size_t g_files_event_bytes = 0;
+constexpr size_t kMaxFilesEvents = 256;
+constexpr size_t kMaxFilesEventBytes = 8 * 1024 * 1024;
+constexpr size_t kMaxFileChunkBytes = 64 * 1024;
+constexpr uint64_t kFilesBufferedLimit = 512 * 1024;
+
+void PushFilesEvent(std::string type, std::string data = {}, bool binary = false) {
+  std::lock_guard<std::mutex> lock(g_files_event_mutex);
+  if (data.size() > kMaxFilesEventBytes || g_files_events.size() >= kMaxFilesEvents ||
+      g_files_event_bytes + data.size() > kMaxFilesEventBytes) {
+    return;
+  }
+  g_files_event_bytes += data.size();
+  g_files_events.push_back(Event{std::move(type), std::move(data), binary});
+}
+
 void PushEvent(std::string type, std::string data, bool binary) {
   std::lock_guard<std::mutex> lock(g_event_mutex);
 
@@ -391,14 +412,23 @@ class LazyDataChannelObserver : public webrtc::DataChannelObserver {
   void OnStateChange() override {
     const auto state = channel_->state();
 
-    PushEvent("datachannel_state_" + label_,
-              webrtc::DataChannelInterface::DataStateString(state));
+    if (label_ == "files") {
+      PushFilesEvent("datachannel_state_files",
+                     webrtc::DataChannelInterface::DataStateString(state));
+    } else {
+      PushEvent("datachannel_state_" + label_,
+                webrtc::DataChannelInterface::DataStateString(state));
+    }
   }
 
   void OnMessage(const webrtc::DataBuffer& buffer) override {
     std::string data(buffer.data.data<char>(), buffer.data.size());
 
-    PushEvent("datachannel_message_" + label_, std::move(data), buffer.binary);
+    if (label_ == "files") {
+      PushFilesEvent("datachannel_message_files", std::move(data), buffer.binary);
+    } else {
+      PushEvent("datachannel_message_" + label_, std::move(data), buffer.binary);
+    }
   }
 
   void OnBufferedAmountChange(uint64_t /* previous_amount */) override {}
@@ -410,6 +440,7 @@ class LazyDataChannelObserver : public webrtc::DataChannelObserver {
 
 std::unique_ptr<LazyDataChannelObserver> g_control_observer;
 std::unique_ptr<LazyDataChannelObserver> g_auth_observer;
+std::unique_ptr<LazyDataChannelObserver> g_files_observer;
 
 class LazyPeerConnectionObserver : public webrtc::PeerConnectionObserver {
  public:
@@ -450,6 +481,16 @@ class LazyPeerConnectionObserver : public webrtc::PeerConnectionObserver {
       g_auth_observer = std::make_unique<LazyDataChannelObserver>(channel);
       channel->RegisterObserver(g_auth_observer.get());
       PushEvent("datachannel", "auth");
+      return;
+    }
+    if (label == "files") {
+      if (g_files_channel) {
+        g_files_channel->UnregisterObserver();
+      }
+      g_files_channel = channel;
+      g_files_observer = std::make_unique<LazyDataChannelObserver>(channel);
+      channel->RegisterObserver(g_files_observer.get());
+      PushFilesEvent("datachannel", "files");
       return;
     }
     // Unknown labels are deliberately ignored.
@@ -522,11 +563,21 @@ void CleanupControlChannel() {
   if (g_auth_channel) {
     g_auth_channel->UnregisterObserver();
   }
+  if (g_files_channel) {
+    g_files_channel->UnregisterObserver();
+  }
 
   g_control_observer.reset();
   g_auth_observer.reset();
+  g_files_observer.reset();
   g_control_channel = nullptr;
   g_auth_channel = nullptr;
+  g_files_channel = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_files_event_mutex);
+    g_files_events.clear();
+    g_files_event_bytes = 0;
+  }
 }
 
 void CleanupThreads() {
@@ -932,6 +983,11 @@ void lazypc_webrtc_shutdown() {
     std::lock_guard<std::mutex> lock(g_event_mutex);
     g_events.clear();
   }
+  {
+    std::lock_guard<std::mutex> lock(g_files_event_mutex);
+    g_files_events.clear();
+    g_files_event_bytes = 0;
+  }
 
   g_initialized = false;
   CloseTrace("shutdown: complete");
@@ -1282,6 +1338,66 @@ int lazypc_webrtc_send_auth(const void* data, size_t size, int binary) {
       result = g_auth_channel->Send(message) ? 1 : 0;
     });
   }
+  return result;
+}
+
+int lazypc_webrtc_create_files_channel() {
+  if (!g_peer_connection || !g_signaling_thread) return 0;
+  if (g_files_channel) return 1;
+  int result = 0;
+  g_signaling_thread->BlockingCall([&]() {
+    webrtc::DataChannelInit config;
+    auto channel_result = g_peer_connection->CreateDataChannelOrError("files", &config);
+    if (!channel_result.ok()) return;
+    g_files_channel = channel_result.MoveValue();
+    g_files_observer = std::make_unique<LazyDataChannelObserver>(g_files_channel);
+    g_files_channel->RegisterObserver(g_files_observer.get());
+    result = 1;
+  });
+  if (result) PushFilesEvent("datachannel", "files");
+  return result;
+}
+
+int lazypc_webrtc_has_files_channel() { return g_files_channel ? 1 : 0; }
+
+int lazypc_webrtc_files_state() {
+  if (!g_files_channel) return -1;
+  return static_cast<int>(g_files_channel->state());
+}
+
+int lazypc_webrtc_send_files(const void* data, size_t size, int binary) {
+  if (!g_files_channel || !data || size == 0 || size > kMaxFileChunkBytes) return 0;
+  int result = 0;
+  std::string payload(static_cast<const char*>(data), size);
+  if (g_signaling_thread) {
+    g_signaling_thread->BlockingCall([&]() {
+      if (!g_files_channel ||
+          g_files_channel->state() != webrtc::DataChannelInterface::kOpen ||
+          g_files_channel->buffered_amount() > kFilesBufferedLimit) return;
+      webrtc::CopyOnWriteBuffer buffer(payload.data(), payload.size());
+      webrtc::DataBuffer message(buffer, binary != 0);
+      result = g_files_channel->Send(message) ? 1 : 0;
+    });
+  }
+  return result;
+}
+
+int lazypc_webrtc_next_files_event(char* event_type, size_t event_type_capacity,
+                                   char* event_data, size_t event_data_capacity,
+                                   int* binary) {
+  if (!event_type || !event_data || !binary || event_type_capacity == 0 ||
+      event_data_capacity == 0) return 0;
+  std::lock_guard<std::mutex> lock(g_files_event_mutex);
+  if (g_files_events.empty()) return 0;
+  const Event& event = g_files_events.front();
+  if (event.type.size() + 1 > event_type_capacity ||
+      event.data.size() > event_data_capacity) return -1;
+  std::memcpy(event_type, event.type.c_str(), event.type.size() + 1);
+  if (!event.data.empty()) std::memcpy(event_data, event.data.data(), event.data.size());
+  *binary = event.binary ? 1 : 0;
+  const int result = static_cast<int>(event.data.size());
+  g_files_event_bytes -= event.data.size();
+  g_files_events.pop_front();
   return result;
 }
 

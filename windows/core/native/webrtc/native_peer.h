@@ -56,6 +56,16 @@ LAZYPC_API int lazypc_webrtc_send_control(
 
 LAZYPC_API int lazypc_webrtc_control_state();
 
+// Dedicated file-transfer DataChannel. File events use an independent,
+// bounded native queue and never enter the control event queue.
+LAZYPC_API int lazypc_webrtc_create_files_channel();
+LAZYPC_API int lazypc_webrtc_has_files_channel();
+LAZYPC_API int lazypc_webrtc_files_state();
+LAZYPC_API int lazypc_webrtc_send_files(const void* data, size_t size, int binary);
+LAZYPC_API int lazypc_webrtc_next_files_event(
+    char* event_type, size_t event_type_capacity,
+    char* event_data, size_t event_data_capacity, int* binary);
+
 /*
  * Returns:
  *   0  = no event

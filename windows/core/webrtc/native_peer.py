@@ -121,6 +121,19 @@ class NativePeer:
 
         dll.lazypc_webrtc_control_state.argtypes = []
         dll.lazypc_webrtc_control_state.restype = ctypes.c_int
+        dll.lazypc_webrtc_create_files_channel.argtypes = []
+        dll.lazypc_webrtc_create_files_channel.restype = ctypes.c_int
+        dll.lazypc_webrtc_has_files_channel.argtypes = []
+        dll.lazypc_webrtc_has_files_channel.restype = ctypes.c_int
+        dll.lazypc_webrtc_files_state.argtypes = []
+        dll.lazypc_webrtc_files_state.restype = ctypes.c_int
+        dll.lazypc_webrtc_send_files.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        dll.lazypc_webrtc_send_files.restype = ctypes.c_int
+        dll.lazypc_webrtc_next_files_event.argtypes = [
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p,
+            ctypes.c_size_t, ctypes.POINTER(ctypes.c_int),
+        ]
+        dll.lazypc_webrtc_next_files_event.restype = ctypes.c_int
 
         # ------------------------------------------------------------
         # SDP
@@ -324,6 +337,49 @@ class NativePeer:
         return int(
             self._dll.lazypc_webrtc_control_state()
         )
+
+    def create_files_channel(self):
+        self._require_peer()
+        if self.has_files_channel():
+            return
+        if self._dll.lazypc_webrtc_create_files_channel() != 1:
+            raise NativeWebRTCError("Failed to create files DataChannel")
+
+    def has_files_channel(self) -> bool:
+        self._require_peer()
+        return self._dll.lazypc_webrtc_has_files_channel() == 1
+
+    def files_state(self) -> int:
+        self._require_peer()
+        return int(self._dll.lazypc_webrtc_files_state())
+
+    def send_files(self, data: bytes, binary: bool = True) -> bool:
+        self._require_peer()
+        if not data or len(data) > 64 * 1024:
+            return False
+        buffer = ctypes.create_string_buffer(data)
+        return self._dll.lazypc_webrtc_send_files(
+            ctypes.cast(buffer, ctypes.c_void_p), len(data), 1 if binary else 0
+        ) == 1
+
+    def next_files_event(self):
+        event_type_capacity = 256
+        event_data_capacity = 1024 * 1024
+        type_buffer = ctypes.create_string_buffer(event_type_capacity)
+        data_buffer = ctypes.create_string_buffer(event_data_capacity)
+        binary = ctypes.c_int(0)
+        result = self._dll.lazypc_webrtc_next_files_event(
+            type_buffer, event_type_capacity, data_buffer,
+            event_data_capacity, ctypes.byref(binary),
+        )
+        if result == 0:
+            return None
+        if result < 0:
+            raise NativeWebRTCError("Native files event buffer is too small")
+        raw = data_buffer.raw[:result]
+        data = bytes(raw) if binary.value else raw.decode("utf-8", errors="replace")
+        return {"type": type_buffer.value.decode("utf-8", errors="replace"),
+                "data": data, "binary": bool(binary.value)}
 
     def send_control(
         self,

@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -19,6 +20,7 @@ import androidx.core.app.NotificationCompat
 import com.example.lazypc.R
 import com.example.lazypc.network.WsClient
 import com.example.lazypc.webrtc.WebRTCClient
+import com.example.lazypc.webrtc.FileTransferManager
 import kotlinx.coroutines.Job
 import com.example.lazypc.security.SecureLinkV4
 import com.example.lazypc.security.SecureLinkNoiseKeyStore
@@ -69,6 +71,9 @@ class WebRTCForegroundService : Service() {
     private var onTrustedPcPaired: ((String, String?) -> Unit)? = null
     private var onSecureLinkPaired: ((String, String) -> Unit)? = null
     private var onSecurePcPlatform: ((String, String) -> Unit)? = null
+    @Volatile var onFilesBytes: ((ByteArray) -> Unit)? = null
+    @Volatile var onFileTransferEvent: ((Map<String, Any>) -> Unit)? = null
+    private var fileTransferManager: FileTransferManager? = null
     private var onDirectSessionState: ((Boolean, Boolean, String?) -> Unit)? = null
     private var onOrdinaryAuthRequired: (() -> Unit)? = null
     private var onPcStatus: ((String, Boolean) -> Unit)? = null
@@ -333,6 +338,35 @@ class WebRTCForegroundService : Service() {
         )
 
         webrtc.onSecureAuthText = { text -> handleSecureSessionAuthChallenge(text) }
+        // File payloads are never exposed to app-level handlers before the
+        // Secure Link v4 session authorization has completed.
+        fileTransferManager = FileTransferManager(
+            context = this,
+            sendBytes = { packet -> webrtc.sendFileChunk(packet) },
+            onEvent = { event -> onFileTransferEvent?.invoke(event) }
+        )
+        webrtc.onFilesBytes = { bytes ->
+            if (secureSessionAuthorized && sessionConnected) {
+                // File frames stay on the dedicated files channel and are
+                // decoded by FileTransferManager, never by the control handler.
+                serviceScope.launch {
+                    try {
+                        fileTransferManager?.handleFrame(bytes)
+                    } catch (error: Throwable) {
+                        Log.e(TAG, "File-transfer frame rejected", error)
+                        onFileTransferEvent?.invoke(
+                            mapOf(
+                                "type" to "error",
+                                "message" to (error.message ?: "Ошибка приёма файла")
+                            )
+                        )
+                    }
+                }
+                onFilesBytes?.invoke(bytes)
+            } else {
+                Log.w(TAG, "Dropped files-channel payload before session authorization")
+            }
+        }
         webrtc.init()
         webrtc.createPeerConnection()
 
@@ -529,6 +563,8 @@ class WebRTCForegroundService : Service() {
         onSecureLinkPaired = null
         onSecurePcPlatform = null
         onDirectSessionState = null
+        onFileTransferEvent = null
+        onFilesBytes = null
         onOrdinaryAuthRequired = null
         onSecureLinkSas = null
         onSecureLinkCodeAccepted = null
@@ -1502,6 +1538,87 @@ class WebRTCForegroundService : Service() {
         ws.close()
     }
 
+    /** Request the remote PC's drives or a folder listing over the authenticated files channel. */
+    fun requestRemoteDirectory(path: String? = null, offset: Int = 0) {
+        if (!isSecureSessionAuthorized()) {
+            onFileTransferEvent?.invoke(mapOf("type" to "error", "message" to "Нет авторизованного подключения"))
+            return
+        }
+        val manager = fileTransferManager ?: run {
+            onFileTransferEvent?.invoke(mapOf("type" to "error", "message" to "Файловый канал не готов"))
+            return
+        }
+        serviceScope.launch {
+            try {
+                manager.requestDirectory(path, offset)
+            } catch (error: Throwable) {
+                Log.e(TAG, "Could not browse remote directory", error)
+                onFileTransferEvent?.invoke(mapOf("type" to "directory_error", "path" to (path ?: ""), "message" to (error.message ?: "Не удалось открыть папку")))
+            }
+        }
+    }
+
+    /** Download a selected remote file using the existing acknowledged LPF1 transfer. */
+    fun downloadRemoteFile(path: String) {
+        if (!isSecureSessionAuthorized()) {
+            onFileTransferEvent?.invoke(mapOf("type" to "error", "message" to "Нет авторизованного подключения"))
+            return
+        }
+        val manager = fileTransferManager ?: run {
+            onFileTransferEvent?.invoke(mapOf("type" to "error", "message" to "Файловый канал не готов"))
+            return
+        }
+        serviceScope.launch {
+            try {
+                manager.requestDownload(path)
+            } catch (error: Throwable) {
+                Log.e(TAG, "Could not request remote file", error)
+                onFileTransferEvent?.invoke(mapOf("type" to "error", "message" to (error.message ?: "Не удалось запросить файл")))
+            }
+        }
+    }
+
+    /** Cancel an active transfer in either direction. */
+    fun cancelFileTransfer(transferId: String) {
+        if (!isSecureSessionAuthorized()) return
+        val manager = fileTransferManager ?: return
+        serviceScope.launch {
+            try {
+                manager.cancelTransfer(transferId)
+            } catch (error: Throwable) {
+                Log.e(TAG, "Could not cancel file transfer", error)
+                onFileTransferEvent?.invoke(mapOf("type" to "error", "id" to transferId, "message" to (error.message ?: "Не удалось отменить передачу")))
+            }
+        }
+    }
+
+    /** Send a user-selected Android document over the dedicated files channel. */
+    fun sendFile(uri: Uri) {
+        if (!isSecureSessionAuthorized()) {
+            onFileTransferEvent?.invoke(
+                mapOf("type" to "error", "message" to "Нет авторизованного подключения")
+            )
+            return
+        }
+        val manager = fileTransferManager
+        if (manager == null) {
+            onFileTransferEvent?.invoke(
+                mapOf("type" to "error", "message" to "Файловый канал не готов")
+            )
+            return
+        }
+        serviceScope.launch {
+            try {
+                manager.sendUri(uri)
+            } catch (error: Throwable) {
+                Log.e(TAG, "Could not send file", error)
+                onFileTransferEvent?.invoke(
+                    mapOf("type" to "error", "message" to (error.message ?: "Не удалось отправить файл"))
+                )
+            }
+        }
+    }
+
     // =====================================================================
     // WEBRTC ACCESS
     // =====================================================================
@@ -1890,6 +2007,8 @@ class WebRTCForegroundService : Service() {
         onSessionState = null
         onSessionError = null
         onDirectSessionState = null
+        onFileTransferEvent = null
+        onFilesBytes = null
 
         pendingPairingPayload = null
         pendingPairingPcIdentityPublic = null
@@ -1908,6 +2027,8 @@ class WebRTCForegroundService : Service() {
         directSessionTimeoutJob?.cancel()
         directSessionTimeoutJob = null
 
+        fileTransferManager?.close()
+        fileTransferManager = null
         serviceScope.cancel()
 
         if (::ws.isInitialized) {
